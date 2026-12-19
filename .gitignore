@@ -1,0 +1,12 @@
+# 固件二进制不入库（自行解包到 fw/，见 fw/README-固件来源.md）
+fw/*.so
+# 构建中间物
+build/*.o
+build/*.elf
+build/*.exe
+build/*.pdb
+build/host_probe_test.*
+build/build_log.txt
+build/pb_focus_mod.bin
+__pycache__/
+*.pyc

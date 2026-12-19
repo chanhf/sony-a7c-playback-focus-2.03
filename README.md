@@ -1,0 +1,173 @@
+# sony-a7c-playback-focus-2.03
+
+Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF 里的对焦点位置画一个**绿色对焦框**
+（18×12，竖持自动切 12×18 并与原厂旋转后的画面重新对齐）。
+交付形态是 **SMOD v2 模块 `回放焦点显示.mod`**（SD 卡 `mods/` 加载，菜单名「回放焦点显示」，
+`flags=0xC` = RELOC | AUTO_ON 默认开启）。**不刷固件、不改 flash，断电即恢复原厂。**
+
+- 机身：ILCE-7C，FW `2.03`，build `39119_08.2026013101`
+- 目标进程：`im.elf`，宿主库 `libInfraFsys.so` / `libObj.so` / `viewUnified2.so` / `libdig_level.so`
+- **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
+  及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
+  —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
+- 产物：`build/回放焦点显示.mod`（9676 B，sha256 `4324b89c…9782a4d363`，code 9216 B，bss 6232 B，2 hooks，43 relocs）
+- 状态：**离线验证全部通过**（mt2mod 严格自检 + 模块复核 + C 版解析器 500/500 对齐）；
+  RAM 注入版 v14 已真机验收；**SD 模块形态待上机验收**（见 DELIVERY.md「上机步骤」）。
+
+> 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
+> 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
+> 请自行从自己的机身固件解包到 `fw/`（SHA-256 见 `fw/SHA256.txt`）。
+
+---
+
+## 一、上下游关系（Upstream / Downstream）
+
+### 上游链条
+
+```
+ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::wgtsys 层 + GEN_CacheInsImg 软画布）
+  └── 本仓库（A7C 2.03 移植，先 RAM 注入验证，再打包为 SMOD v2 模块）
+容器 / 工具层：
+   ├── waisiwei17/sony-a7c-open-plugin          ← mlv2 core / SMOD v2 容器 / RLC1 重定位 / AUTO_ON
+   ├── yyffqq261020-yu/sony-a7c-fw203-adapter   ← 适配层 + smod.py 读取校验器
+   ├── chanhf/sony-a7c-dualhud-2.03             ← 同显仓库：SMOD 模块格式/构建/地址台账 mt2mod 的出处
+   └── AlphaPrism-dev/prism-research            ← 方法论（换方向先复核上游、基址现读 /proc/pid/maps）
+```
+
+| 角色 | 仓库 | 我们拿了什么 |
+|---|---|---|
+| 上游（功能直接参考） | [nolan2628/ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) | 回放对焦框的总体思路：解析 EXIF MakerNote 对焦点 → 建 `ux::wgtsys` 层 → `GEN_CacheInsImg` 640×480 RGBA4444 软画布直写 → sprite 提交；但上游只做了 JPG（本仓库 JPG / ARW 都支持：同一套解析器吃 JPEG APP1 与裸 TIFF） |
+| 上游（模块容器） | [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) | SMOD v2 头/钩子记录/RLC1 重定位/flags 语义（`core.c`） |
+| 上游（适配层） | [yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter) | `smod.py` 校验器、SD `mods/` 安装方式 |
+| 同代参考 | [chanhf/sony-a7c-dualhud-2.03](https://github.com/chanhf/sony-a7c-dualhud-2.03) | SMOD 模块工程范式：`mt2mod.py`（含地址台账 `used_addrs.json`）、README/DELIVERY 格式、fw 不入库约定 |
+| 方法论 | [AlphaPrism-dev/prism-research](https://github.com/AlphaPrism-dev/prism-research) | 换方向先查上游；所有库地址现读 maps（每次开机 ASLR 不同） |
+
+### 下游登记
+
+目前没有已知的下游项目。基于本仓库做了别的机型/固件移植，欢迎开 issue 登记。
+
+---
+
+## 二、已实现
+
+| # | 功能 | 状态 |
+|---|---|---|
+| 1 | 回放**单张全览**显示对焦框（绿框 18×12，无中心点） | ✅（RAM v14 真机验收） |
+| 2 | 只解析 Sony MakerNote `0x2027`（refW,refH,focusX,focusY）→ 映射到 640×480 显示坐标 | ✅ |
+| 3 | 相册索引/预览页（pvb≠0x10）不显示 | ✅ |
+| 4 | 横竖持自动切换：读 `libdig_level` 的 roll（double，`|roll|>45°`）→ 框 12×18 并按原厂画面旋转重定标居中 | ✅ |
+| 5 | JPG + ARW 都支持（JPEG APP1 Exif 与裸 TIFF 同一解析器；C 版离线对齐 500/500） | ✅ |
+| 6 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、43 条 RLC1 重定位、AUTO_ON） | ✅ 离线全检；⏳ 真机 SD 验收 |
+
+---
+
+## 三、机制
+
+### 三个数据源（全部运行时现读，不写死）
+
+1. **对焦点**：`Fsys_Read` 读出的文件头里 EXIF → IFD0 → ExifIFD → MakerNote（`0x927c`）→
+   - `0x2027`：`refW, refH, focusX, focusY`（4×u16）
+   - `0x2037`：`fw, fh`（对焦框尺寸，2×u16）
+2. **页面状态**：`viewUnified2.so+0x4a479d` `getCurrentViewPbBase()` == `0x10` 才显示（单张全览）。
+3. **横竖持**：`libdig_level.so` rw `+0x3c8` 的 double roll。
+
+### 两个钩子（模块版）
+
+| 钩子 | 位置 | 打掉 | 作用 |
+|---|---|---|---|
+| hook0 | `libInfraFsys.so+0x19088`（`Fsys_Read` 入口） | 12 B（`push.w {r4-r11,lr}; mov r6,r1; ldr r1,[pc,#0x1fc]; sub sp,#0x14; mov r5,r0`） | 入口跳 `fx_hook0_entry` → 放回原厂序言（`fx_tramp`）→ 回跳 `Fsys_Read+12`；原厂 epilogue 的 `pop … pc` 回到 `fx_post`：调用 C 版 `probe_after_read(buf,len)` 解析 EXIF 写模块 bss `g_scr`，保留返回值原样返回 |
+| hook1 | `libObj.so+0x6184B4`（`postMousePress` 尾部 `bl 0x6183A4`） | 8 B（连同下一条 `add.w r7,r7,#0x14`） | `fx_hook1_entry` → `fx_attach()` 建 ticker 心跳层 → 跳原厂 bl 目标；`fx_hook1_ret` 补回 `add.w r7,r7,#0x14` 再跳 `libObj+0x6184BC` |
+
+### 绘制
+
+`ux::wgtsys` 层 + `GEN_CacheInsImg` 640×480 RGBA4444 软画布：
+`GRM_bitmapWriteLockBits` 直写 bits → 画 2px 绿框（`0x0F0F`）→ `sprite_set_img / sprite_invalidate` 提交。
+每 ticker 仅在 sig/rot 变化时重画；`pvb!=0x10` 或未 attach 时 `overlay_hide`。
+
+### 模块化关键：指针表 + RLC1（位置无关）
+
+RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址），换次开机必错位。模块版改为：
+
+- **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode`）；
+- 所有库地址集中在 `g_tbl[43]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
+  初值 = 构建会话（`offsets/maps_live35.txt`）运行时地址；
+  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（43 条，4 个库）。
+  core 加载时按本次开机实际基址重算（`bias = 实际基址 − ref_lo`）。
+- 代码侧所有库调用/读数据都经 `g_tbl[i]`（汇编入口 `fx_hook0_entry/fx_hook1_entry` 也是 PC 相对 `adr` + 经 `fx_ptr(i)` 取表项）；
+- 自身状态（`g_scr`、`g_ticker`、`g_vt`、`g_cw`、各种 counter）在模块 **bss**（core 分配并清零）。
+- `on()` = `fx_mod_on`：打一条 `MOD ON` 日志，返回 3（core 验收要求低两位有 1）。
+- `off()` = `fx_mod_off`：置 `g_stop=1` → tick 里隐藏浮层。
+
+`.mod` 头：name=`回放焦点显示`，flags=`0xC`，fixup=`4`，跳板模板 `dff800f0`（`ldr.w pc,[pc,#4]`），
+两处 hook 目标均 4 对齐。
+
+---
+
+## 四、踩过的坑（模块化这一轮）
+
+- **Thumb 模式下 C 不能写 `r7`**（clang 把 r7 视为保留寄存器）→ svc 助手改放汇编 `fx_sys3`。
+- **zig cc 默认带 `--gc-sections`**：没被引用的 `fx_mod_on/off`（只被 build 脚本按符号值引用）会被删 →
+  linker 脚本 `KEEP(*(.text.fx_mod_on .text.fx_mod_off))`（并去掉 `--gc-sections` 选项也没用，zig 仍默认传）。
+- **clang `-fPIC` 的常量池在 `.text` 里**（`ldr/vldr [pc,#imm]` 的字面量，如 double 180.0 / 除法魔数）：
+  整段线性反汇编会中途停下。构建脚本按函数符号扫 PC 相对加载 → 把 206 个池槽（18 段）作为
+  `--data` 不透明数据区喂给 mt2mod；**mt2mod 为此增强**：`--data` 区间在反汇编/边界/覆盖检查里分段跳过
+  （`seg_split/disasm_map/scan_*` 支持 `data_ranges`），selftest 基线（2172 B / `0c13cfe5…`）不变。
+- **`-fPIC` 不能出现 `.got/.plt`**（构建脚本断言）：静态数据 `static`、导出函数 `hidden + noinline`；
+  取函数地址（`g_vt[34]=&fx_tick`）由链接期常量解析，无动态重定位。
+- **`g_tbl` 必须 `volatile`**：否则 clang 会把表项常量折叠回 `movw/movt` 立即数，重定位就丢了。
+- **bss 起点必须 == payload 长度**：链接脚本 `.data` 末尾 `ALIGN(8)`、`__bss_start` 紧贴；不用 `--on-stub` 追加字节。
+- **`maps` 快照里 ref_lo 用实测为基址（0x6432000 等）**：与同显不同（同显用 ELF link 基址），
+  两种口径都成立——core 按库名找运行时基址算 bias，只要 RLC1 声明区间与表内值同口径即可。
+  本次 B 类改写是"恒等改写"（link 值 == 原值），`--dry` 可复核 43/43 全部回算 ✓。
+
+（RAM 注入阶段的完整台账在会话项目 `A7C_PB_FOCUS_BUGS.md` 第一至十八轮；摘录见 `docs/踩坑摘录.md`。）
+
+---
+
+## 五、目录
+
+```
+a7c-playback-focus/
+├─ README.md                    ← 本文件
+├─ DELIVERY.md                  交付总览：产物/校验/上机步骤/回滚
+├─ src/
+│  ├─ pb_focus_mod.c            模块主体：C 版 probe 解析器 + fx_tick 画框 + fx_attach/on/off（PIC）
+│  ├─ pb_hooks.S                两个钩子入口 + fx_sys3（svc 助手，Thumb 下替代内联 r7）
+│  ├─ pb_tbl.h                  g_tbl 下标表（C/汇编共用）
+│  └─ pb_focus.ld               平铺链接脚本（链接基址 0；.data 尾对齐；bss 紧跟）
+├─ tools/
+│  ├─ build_pbfocus_mod.py      一键构建：zig cc 编译→objcopy→常数池槽检测→mt2mod 出包（写地址台账）
+│  ├─ verify_mod.py             离线复核 .mod：头/钩子/hook 模板/RLC1/入口反汇编抽查
+│  ├─ host_probe_test.c         C 版 probe 的主机（x86）测试桩
+│  └─ align_probe_test.py       对齐测试驱动：C probe vs Python 参考解析器（抽样 D:\chf 的 ARW/JPG）
+├─ offsets/maps_live35.txt      构建会话的 /proc/<pid>/maps 快照（RLC1 ref_lo 口径依据）
+├─ fw/                          固件目录（.so 不入库；SHA256.txt + README-固件来源.md）
+├─ docs/踩坑摘录.md             RAM 阶段 + 模块化阶段坑点摘录
+└─ build/
+   ├─ 回放焦点显示.mod           ★ 交付件（SMOD v2 模块）
+   └─ pb_focus_mod.report.md    mt2mod 生成的移植报告
+```
+
+---
+
+## 六、构建与验证
+
+```powershell
+# 依赖：zig（含 zig cc / objcopy）、python venv（pyelftools + capstone）、modkit/mt2mod.py
+$env:LIB_ROOT = "D:\fw203\playback_focus\a7c-playback-focus\fw"   # 4 个 .so 解包到这里
+& <venv>\Scripts\python.exe tools\build_pbfocus_mod.py            # → build\回放焦点显示.mod
+& <venv>\Scripts\python.exe tools\verify_mod.py build\回放焦点显示.mod
+
+# 解析器离线对齐（可选，需相册样本目录）
+zig cc -O1 -w -o build\host_probe_test.exe tools\host_probe_test.c
+& <venv>\Scripts\python.exe tools\align_probe_test.py --samples 250
+```
+
+构建脚本默认路径可用环境变量 `ZIG` / `MT2MOD` / `LIB_ROOT` / `ADDR_BOOK` 覆盖。
+出包前 mt2mod 严格模式全部检查必须通过（脚本内部断言 + mt2mod `[OK]` 列表）。
+
+## 七、已知限制
+
+- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 43 项 + 两个 hook）。
+- 依赖 mlv2 core 的 SMOD v2 支持（含 `AUTO_ON`、`RLC1`、bss）。
+- 模块形态尚未上机验收；若上机异常，回滚方式见 `DELIVERY.md`（删掉 SD 上的 `.mod` 重启即可）。
