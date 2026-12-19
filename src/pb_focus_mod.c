@@ -194,6 +194,7 @@ static void log_raw(const char *s)
     long fd = sys3(5, (u32)(uptr)LOG_PATH, 0x441u, 0644u);
     if (fd >= 0) {
         sys3(4, (u32)fd, (u32)(uptr)s, n);
+        sys3(118, (u32)fd, 0, 0);   /* fsync：崩后日志数据块不丢（之前只长了 size，内容是 0） */
         sys3(6, (u32)fd, 0, 0);
     }
 }
@@ -279,10 +280,33 @@ static volatile u8 g_scr[0x1000] __attribute__((aligned(8)));
 
 static u32 scr_get(u32 off) { return *(volatile u32 *)(g_scr + off); }
 static void scr_set(u32 off, u32 v) { *(volatile u32 *)(g_scr + off) = v; }
-static u32 scr_rd16(const u8 *p) { return (u32)p[0] | ((u32)p[1] << 8); }
+/* 真机读文件缓冲必须逐字节（volatile u8）：不能让 clang 合并成 32 位 ldr.w——
+   EXIF 条目值字段在 TIFF 里是任意偏移（IFD0 条目 e+8 落在 buf+30 这种 2 mod 4 地址），
+   合并出来的非对齐 ldr.w 在真机（对齐模型/非对齐支持未知的嵌入式内核）上会直接崩；
+   旧版正是死在 T2n 之后 IFD0 循环里 0x8769 分支的唯一一条非对齐 ldr.w 上。 */
+static u32 scr_rd16(const u8 *p)
+{
+    volatile const u8 *q = p;
+    return (u32)q[0] | ((u32)q[1] << 8);
+}
 static u32 scr_rd32(const u8 *p)
 {
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+    volatile const u8 *q = p;
+    return (u32)q[0] | ((u32)q[1] << 8) | ((u32)q[2] << 16) | ((u32)q[3] << 24);
+}
+
+/* ---------- fx 状态（probe 不 attach：挂载只走 on()（core UI 线程）或 hook1 兜底） ---------- */
+static volatile u32 g_attached, g_running, g_cv_done, g_stop, g_force;
+static volatile u32 g_ticks, g_tid, g_tlayer;
+void fx_attach(void);
+
+/* 偏移合法性：off+need 不越界（避开指针加法溢出） */
+static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
+{
+    u32 avail;
+    if (base > end) return 0;
+    avail = (u32)(end - base);
+    return off <= avail && need <= avail - off;
 }
 
 /* ---------- C 版 probe（照 probe36 汇编逐条等价：只认小端 II；失败保留 stage） ---------- */
@@ -290,6 +314,7 @@ __attribute__((visibility("hidden"), noinline))
 void probe_after_read(const u8 *buf, u32 len)
 {
     if (!buf) return;
+    if (scr_get(S_CNT) == 0u) log_raw("R1\n");   /* 诊断：hook0 第一次进 probe */
     scr_set(S_CNT, scr_get(S_CNT) + 1);
     {
         u32 r1 = (scr_get(S_CNT) - 1u) & 15u;
@@ -311,6 +336,9 @@ void probe_after_read(const u8 *buf, u32 len)
 
     scr_set(S_SIGCNT, scr_get(S_SIGCNT) + 1);
     u32 sig = scr_get(S_SIGCNT);
+    log_num_free("PR ", sig);
+    log_hex_n("PBUF ", (u32)(uptr)buf);
+    log_num_free("PLEN ", len);
     volatile u32 *slot = (volatile u32 *)(g_scr + HIST_OFF + (((sig - 1u) & 7u) << 6));
     for (int k = 0; k < 16; k++) slot[k] = 0;
     slot[15] = sig;
@@ -340,7 +368,9 @@ void probe_after_read(const u8 *buf, u32 len)
     const u8 *tiff = 0;
     if (type == 1u) {
         const u8 *p = buf + 2;
+        int guard = 0;
         for (;;) {
+            if (++guard > 64) PFAIL();
             if (p + 4 > end) PFAIL();
             if (p[0] != 0xff) PFAIL();
             u8 m = p[1];
@@ -348,31 +378,33 @@ void probe_after_read(const u8 *buf, u32 len)
             if (m == 0xd8 || m == 0x01 || (m >= 0xd0 && m <= 0xd7)) { p += 2; continue; }
             u32 seg = ((u32)p[2] << 8) | p[3];
             if (seg <= 2) PFAIL();
-            const u8 *next = p + 2 + seg;
-            if (m == 0xe1 && seg >= 8 &&
+            if (m == 0xe1 && seg >= 8 && p + 10 <= end &&
                 p[4] == 0x45 && p[5] == 0x78 && p[6] == 0x69 && p[7] == 0x66 &&
                 p[8] == 0 && p[9] == 0) {
                 tiff = p + 10;
                 break;
             }
-            p = next;
+            p = p + 2 + seg;
         }
     } else {
         tiff = buf;
     }
-    if (tiff + 4 > end) PFAIL();
+    if (tiff + 8 > end) PFAIL();
     if (!(tiff[0] == 'I' && tiff[1] == 'I' && tiff[2] == 0x2a && tiff[3] == 0)) PFAIL();
     scr_set(S_TIFFOFF, (u32)(tiff - buf));
     slot[2] = 1;
+    log_num_free("T1 ", (u32)(tiff - buf));
 
     /* ---- IFD0：0x0112 Orientation / 0x8769 ExifIFD ---- */
     {
         u32 ifd0 = scr_rd32(tiff + 4);
         scr_set(S_IFD0, ifd0);
-        if (tiff + ifd0 + 2 > end) PFAIL();
+        log_hex_n("T2i ", ifd0);
+        if (!off_ok(tiff, end, ifd0, 2)) PFAIL();
         const u8 *p0 = tiff + ifd0;
         scr_set(V_IFD0, (u32)(uptr)p0);
         u32 n0 = scr_rd16(p0);
+        log_num_free("T2n ", n0);
         if (n0 == 0 || n0 > 256) PFAIL();
         scr_set(V_N, n0); scr_set(S_N0, n0);
         const u8 *e = p0 + 2;
@@ -388,12 +420,13 @@ void probe_after_read(const u8 *buf, u32 len)
             }
             e += 12; n0--;
         }
+        log_num_free("T2 ", ifd0);
     }
     {
         u32 exif = scr_get(V_EXIF);
         if (!exif) PFAIL();
         slot[2] = 2;
-        if (tiff + exif + 2 > end) PFAIL();
+        if (!off_ok(tiff, end, exif, 2)) PFAIL();
         const u8 *pe = tiff + exif;
         u32 n1 = scr_rd16(pe);
         if (n1 == 0 || n1 > 256) PFAIL();
@@ -412,14 +445,15 @@ void probe_after_read(const u8 *buf, u32 len)
             }
             e += 12; n1--;
         }
+        log_num_free("T3 ", exif);
     }
 
     /* ---- MakerNote：可选 "SONY" 前缀 +12；找 0x2027 / 0x2037 ---- */
     {
         u32 mo = scr_get(V_MN);
+        if (!off_ok(tiff, end, mo, 2)) PFAIL();
         const u8 *pm = tiff + mo;
-        if (pm + 2 > end) PFAIL();
-        if (pm[0] == 'S' && pm[1] == 'O' && pm[2] == 'N' && pm[3] == 'Y') pm += 12;
+        if (pm + 4 <= end && pm[0] == 'S' && pm[1] == 'O' && pm[2] == 'N' && pm[3] == 'Y') pm += 12;
         if (pm + 2 > end) PFAIL();
         u32 n2 = scr_rd16(pm);
         if (n2 == 0 || n2 > 512) PFAIL();
@@ -430,20 +464,23 @@ void probe_after_read(const u8 *buf, u32 len)
             if (e + 12 > end) PFAIL();
             u32 tag = scr_rd16(e);
             if (tag == 0x2027) {
-                const u8 *v = tiff + scr_rd32(e + 8);
-                if (v + 8 > end) PFAIL();
+                u32 vo = scr_rd32(e + 8);
+                if (!off_ok(tiff, end, vo, 8)) PFAIL();
+                const u8 *v = tiff + vo;
                 scr_set(V_REFW, scr_rd16(v));
                 scr_set(V_REFH, scr_rd16(v + 2));
                 scr_set(V_CX, scr_rd16(v + 4));
                 scr_set(V_CY, scr_rd16(v + 6));
             } else if (tag == 0x2037) {
-                const u8 *v = tiff + scr_rd32(e + 8);
-                if (v + 6 > end) PFAIL();
+                u32 vo = scr_rd32(e + 8);
+                if (!off_ok(tiff, end, vo, 6)) PFAIL();
+                const u8 *v = tiff + vo;
                 scr_set(V_FW, scr_rd16(v));
                 scr_set(V_FH, scr_rd16(v + 2));
             }
             e += 12; n2--;
         }
+        log_num_free("T4 ", mo);
     }
     slot[2] = 5;
     {
@@ -460,9 +497,11 @@ void probe_after_read(const u8 *buf, u32 len)
         slot[7] = scr_get(S_ORIENT); slot[8] = scr_get(S_FW); slot[9] = scr_get(S_FH);
         slot[10] = scr_get(S_TIFFOFF); slot[11] = scr_get(S_MNOFF);
         slot[12] = scr_get(S_IFD0); slot[13] = scr_get(S_EXIF);
+        log_tag_n("POK ", sig);
         return;
     }
 pfail:
+    log_tag_n("PF ", slot[2]);
     slot[10] = scr_get(S_TIFFOFF);
     slot[11] = scr_get(S_MNOFF);
     slot[12] = scr_get(S_IFD0);
@@ -475,8 +514,6 @@ pfail:
 static u8  g_ticker[0x200] __attribute__((aligned(8)));
 static u32 g_vt[42] __attribute__((aligned(8)));
 static u8  g_cw[0x400] __attribute__((aligned(8)));
-static volatile u32 g_attached, g_running, g_cv_done, g_stop, g_force;
-static volatile u32 g_ticks, g_tid, g_tlayer;
 static volatile u32 g_layer, g_cl_id, g_tl_id;
 static volatile u32 g_shown, g_last_sig, g_pb_state, g_err;
 static volatile u32 g_cv_try, g_cv_ok, g_vis;
@@ -486,7 +523,7 @@ static volatile u32 g_dbg3[16];
 static u32 g_ore_t, g_ore_cnt;
 static u32 g_v9_init, g_fbw, g_fbh, g_prt, g_vp, g_loe, g_chg, g_inh;
 static u32 g_pv_init, g_pv_b, g_pv_m;
-static u32 g_rot, g_rot_drawn;
+static u32 g_rot, g_rot_drawn, g_tr_vsig, g_tr_vsl;
 static void *g_sys;
 static u32 g_gfx, g_bmp, g_rid, g_pitch, g_rowpx;
 static u8 *g_bits;
@@ -581,7 +618,9 @@ static int canvas_clear(void)
 {
     if (!g_bmp || !g_pitch) return -1;
     void *bits = 0;
+    log_raw("c0\n");
     int rc = ((fn_grm_lock)(uptr)g_tbl[T_GRM_LOCK])((void *)(uptr)g_bmp, -1, &bits);
+    log_tag_n("c1 ", (u32)rc);
     if (rc != 0 || !bits) {
         log_tag_n("ERR lk ", (u32)rc);
         return -2;
@@ -589,7 +628,9 @@ static int canvas_clear(void)
     g_bits = (u8 *)bits;
     g_dbg[23] = (u32)(uptr)bits;
     pb_memset(bits, 0, g_pitch * CW_H);
+    log_raw("c2\n");
     ((fn_grm_unlock)(uptr)g_tbl[T_GRM_UNLOCK])((void *)(uptr)g_bmp);
+    log_raw("c3\n");
     return 0;
 }
 
@@ -619,6 +660,7 @@ static void span_fill(int x, int y, int w, u16 c)
 static void draw_box(int x, int y, int bw, int bh)
 {
     const int T = 2;
+    log_raw("b0\n");
     for (int r = 0; r < T; r++) {
         span_fill(x, y + r, bw, COL_FRAME);
         span_fill(x, y + bh - 1 - r, bw, COL_FRAME);
@@ -629,15 +671,22 @@ static void draw_box(int x, int y, int bw, int bh)
         put_px(x + bw - 2, y + r, COL_FRAME);
         put_px(x + bw - 1, y + r, COL_FRAME);
     }
+    log_raw("b1\n");
 }
 
 static void overlay_show(void)
 {
+    log_raw("o0\n");
     ((fn_set_size)(uptr)g_tbl[T_CI_SET_SIZE])(g_cw, (float)CW_W, (float)CW_H);
+    log_raw("o1\n");
     ((fn_bool)(uptr)g_tbl[T_LAYER_ACTIVE])((void *)(uptr)g_layer, 1);
+    log_raw("o2\n");
     ((fn_void)(uptr)g_tbl[T_MOVE_LAST])((void *)(uptr)g_layer);
+    log_raw("o3\n");
     ((fn_void)(uptr)g_tbl[T_WIDGET_MOVE_LAST])(g_cw);
+    log_raw("o4\n");
     ((fn_void)(uptr)g_tbl[T_SPRITE_INV])(g_cw + 0x164);
+    log_raw("o5\n");
 }
 static void overlay_hide(void)
 {
@@ -649,8 +698,11 @@ static void overlay_hide(void)
 static void canvas_commit(void)
 {
     u8 *sprite = g_cw + 0x164;
+    log_raw("k0\n");
     ((fn_sprite_setimg)(uptr)g_tbl[T_SPRITE_SETIMG])(sprite, g_rid, 0x80u);
+    log_raw("k1\n");
     ((fn_void)(uptr)g_tbl[T_SPRITE_INV])(sprite);
+    log_raw("k2\n");
 }
 
 static int canvas_create(void)
@@ -726,12 +778,13 @@ __attribute__((visibility("hidden")))
 void fx_tick(void *self)
 {
     if (!g_running) return;
-    if (self != (void *)g_ticker || gettid_self() != (int)g_tid) {
+    if (self != (void *)g_ticker) {
         g_running = 0;
         g_err = 0x51;
-        log_raw("ERR tid\n");
+        log_raw("ERR self\n");
         return;
     }
+    if (!g_tid) { g_tid = (u32)gettid_self(); log_num_free("TID ", g_tid); }  /* 自动 attach 可能不在 UI 线程：tick 线程改为首次 tick 现绑 */
     g_ticks++;
     g_dbg[1] = g_ticks;
     if (g_stop) {
@@ -871,10 +924,14 @@ void fx_tick(void *self)
     volatile u32 *sc = scr32();
     u32 sig = sc[6];  /* g_scr+0x18 sigcnt */
     g_dbg[4] = sig;
+    if (sig != g_tr_vsig) { g_tr_vsig = sig; log_tag_n("VSIG ", sig); }
     if (!sig) return;
     u32 idx = (sig - 1u) & 7u;
     volatile u32 *sl = (volatile u32 *)(g_scr + HIST_OFF + idx * 64u);
-    if (sl[15] != sig) return;
+    if (sl[15] != sig) {
+        if (g_tr_vsl != sig) { g_tr_vsl = sig; log_tag_n("VSLM ", sig); }
+        return;
+    }
     u32 ok = sl[1], stage = sl[2];
     if (!ok || stage != 6) {
         if (g_last_sig != sig) {
@@ -887,22 +944,27 @@ void fx_tick(void *self)
     }
     if (sig == g_last_sig && g_shown && g_rot == g_rot_drawn) return;
 
+    log_tag_n("D0 sig ", sig);
     int x, y, bw, bh;
     if (!map_focus(sl[3], sl[4], sl[5], sl[6], sl[7], sl[8], sl[9], (int)g_rot, &x, &y, &bw, &bh)) {
         g_last_sig = sig;
+        log_raw("D1 mapfail\n");
         if (g_shown) { overlay_hide(); g_shown = 0; }
         return;
     }
+    log_raw("D2\n");
 
     if (!g_shown) {
         overlay_show();
         g_shown = 1;
         g_vis = 1;
     }
+    log_raw("D3\n");
     if (canvas_clear() == 0) {
         draw_box(x, y, bw, bh);
         canvas_commit();
     }
+    log_raw("D4\n");
 
     g_last_sig = sig;
     g_rot_drawn = g_rot;
@@ -923,11 +985,10 @@ void fx_attach(void)
 {
     if (g_attached) return;
     g_attached = 1;
-    g_tid = (u32)gettid_self();
     void *sys = ((fn_sysinst)(uptr)g_tbl[T_SYSINST])();
     g_sys = sys;
     log_hex_n("ATT sys ", (u32)(uptr)sys);
-    if (!sys || (uptr)sys < 0x10000u) { g_err = 1; log_raw("ERR sys\n"); return; }
+    if (!sys || (uptr)sys < 0x10000u) { g_err = 1; log_raw("ERR sys\n"); g_attached = 0; return; }
 
     pb_memset(g_ticker, 0, 0x200);
     log_raw("m\n");
@@ -940,6 +1001,7 @@ void fx_attach(void)
     if (!orig || orig[32] != expect) {
         g_err = 2;
         log_raw("ERR vt\n");
+        g_attached = 0;
         return;
     }
     for (int i = 0; i < 42; i++) g_vt[i] = (u32)orig[i - 2];
@@ -951,7 +1013,7 @@ void fx_attach(void)
     log_raw("i\n");
     void *tl = ((fn_create_layer)(uptr)g_tbl[T_CREATE_LAYER])(sys, (const u32 *)&g_tl_id);
     log_hex_n("tl ", (u32)(uptr)tl);
-    if (!tl) { g_err = 3; log_raw("ERR tlayer\n"); return; }
+    if (!tl) { g_err = 3; log_raw("ERR tlayer\n"); g_attached = 0; return; }
     g_tlayer = (u32)(uptr)tl;
     ((fn_bool)(uptr)g_tbl[T_LAYER_CLEAR])(tl, 0);
     log_raw("lc\n");
@@ -970,6 +1032,8 @@ u32 fx_mod_on(u32 arg)
 {
     (void)arg;
     log_raw("MOD ON\n");
+    /* 照其他模块的触发模式：core 在 UI 线程里调 on()，on 里直接做完挂载（不等触摸、不等 probe） */
+    fx_attach();
     return 3;   /* core 验收：返回值低两位至少一位为 1 */
 }
 __attribute__((used, visibility("hidden")))

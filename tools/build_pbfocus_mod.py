@@ -294,6 +294,10 @@ def main() -> int:
            "--out", str(mod), "--report", str(rep)]
     if ro[1]:
         cmd += ["--data", f"{ro[0]:#x}:{ro[1]:#x}"]
+    # .rodata 末尾到 .data(g_tbl) 之间的对齐填充字节也算不透明数据区（否则严格模式判为脏代码）
+    ro_end = ro[0] + ro[1] if ro[1] else 0
+    if ro_end and ro_end < da[0]:
+        cmd += ["--data", f"{ro_end:#x}:{da[0] - ro_end:#x}"]
     pools = const_pool_slots(payload, funcs)
     print(f"[elf] clang 常量池槽 {sum(b - a for a, b in pools) // 4} 个 / {len(pools)} 段（--data 不透明区）")
     for a, b in pools:
