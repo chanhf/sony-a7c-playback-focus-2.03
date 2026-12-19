@@ -56,6 +56,11 @@ JUMP_TPL = "dff800f0"  # 默认继承值；两处 hook 目标均 4 对齐
 CFLAGS = [
     "-target", "arm-linux-gnueabihf", "-mcpu=cortex_a5",
     "-mfloat-abi=hard", "-mfpu=vfpv3-d16",
+    # ⚠ 本轮真机教训：zig cc 下光靠 -mcpu=cortex_a5 / -mfpu=vfpv3-d16 挡不住 NEON
+    #   （clang 仍按 +neon 编，ELF .ARM.attributes 还标 Advanced_SIMD_arch=2），
+    #   而 A7C 的 Cortex-A5 / ARM-CXD900X0 没有 NEON（/proc/cpuinfo Features 无 neon）
+    #   → 执行到第一条 NEON（memset 的 vst1.8）指令非法崩溃。必须显式 -neon。
+    "-Xclang", "-target-feature", "-Xclang", "-neon",
     "-Xclang", "-target-feature", "-Xclang", "+thumb-mode",
     "-O2", "-fPIC", "-fvisibility=hidden",
     "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
@@ -123,6 +128,88 @@ def const_pool_slots(payload: bytes, funcs):
     return merged
 
 
+def neon_audit(elf_path: Path, payload: bytes, funcs):
+    """真机无 NEON（Cortex-A5 / ARM-CXD900X0，/proc/cpuinfo 无 neon）：
+    1) .ARM.attributes 不得带 Advanced_SIMD_arch(0x0c)
+    2) 所有函数体内不得出现 NEON 指令 / q 寄存器 / d16-d31（VFPv3-D16 只有 d0-d15）"""
+    import re as _re
+    from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+    with open(elf_path, "rb") as f:
+        e = ELFFile(f)
+        attr = e.get_section_by_name(".ARM.attributes")
+        adata = attr.data() if attr is not None else b""
+    assert b"\x0c\x02" not in adata, "ELF .ARM.attributes 仍标 Advanced_SIMD_arch=2 —— NEON 没关掉"
+    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    neon_base = {"vld1", "vld2", "vld3", "vld4", "vst1", "vst2", "vst3", "vst4",
+                 "vdup", "vext", "vzip", "vuzp", "vtrn", "vshl", "vshr", "vsli", "vsri",
+                 "vand", "vorr", "veor", "vbic", "vbsl", "vmvn", "vswp", "vcombine",
+                 "vmovl", "vmovn", "vaddl", "vaddw", "vmull", "vmlal", "vmlsl",
+                 "vpadd", "vpmax", "vpmin", "vrev16", "vrev32", "vrev64", "vcnt"}
+    qre = _re.compile(r"\bq(?:[0-9]|1[0-5])\b")
+    dre = _re.compile(r"\bd(?:1[6-9]|2[0-9]|3[01])\b")
+    bcc_re = _re.compile(r"^b(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(\.w)?$")
+
+    def tgt_of(op):
+        try:
+            return int(op.rsplit("#", 1)[-1].strip(), 0)
+        except ValueError:
+            return None
+
+    # 只顺着控制流走：clang -fPIC 把字面量池夹在函数体内（st_size 范围内），
+    # 线性扫描会把池里的数据误译成 NEON —— 那不是指令。沿可达路径走就不会踩到池。
+    seen, bad, n_ins = set(), [], 0
+    for s0, sz0 in funcs:
+        if s0 >= len(payload):
+            continue
+        limit = min(s0 + sz0, len(payload))
+        stack = [s0]
+        while stack:
+            pc = stack.pop()
+            while s0 <= pc < limit and pc not in seen and (pc & 1) == 0:
+                seen.add(pc)
+                ins = next(md.disasm(payload[pc:pc + 4], pc), None)
+                if ins is None:
+                    break
+                n_ins += 1
+                base = ins.mnemonic.split(".")[0]
+                if base in neon_base or qre.search(ins.op_str) or dre.search(ins.op_str):
+                    bad.append(f"{ins.address:04x} {ins.mnemonic} {ins.op_str}")
+                mn, op, sz = ins.mnemonic, ins.op_str, ins.size
+                regs = [x.strip() for x in op.replace("{", "").replace("}", "").split(",")]
+                if mn.startswith(("bx", "tbb", "tbh")) or "pc" in regs:
+                    break
+                if mn.startswith("bx") or mn.startswith("tb"):
+                    break
+                if mn.startswith("bl") and not mn.startswith("blx") and "#" in op:
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)      # 直接 bl：callee 也走一遍
+                    pc += sz                 # 返回后继续
+                    continue
+                if mn.startswith("cb") and "#" in op:       # cbz/cbnz：条件跳 + 落空
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)
+                    pc += sz
+                    continue
+                if mn in ("b", "b.w", "bal"):               # 无条件跳
+                    t = tgt_of(op)
+                    if t is None:
+                        break
+                    pc = t
+                    continue
+                if bcc_re.match(mn):                        # 条件 b：跳 + 落空
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)
+                    pc += sz
+                    continue
+                pc += sz
+    assert not bad, f"发现 NEON 指令/寄存器（真机会非法指令崩溃）: {bad[:8]}"
+    print(f"[elf] NEON 审计 OK：无 Advanced_SIMD 属性；沿控制流走 {n_ins} 条指令，"
+          f"无 NEON 指令 / q 寄存器 / d16-d31")
+
+
 def main() -> int:
     BUILD.mkdir(exist_ok=True)
     elf = BUILD / "pb_focus_mod.elf"
@@ -145,6 +232,7 @@ def main() -> int:
             a, sz, ty = secs[nm]
             print(f"   {nm:<8} 0x{a:05X}..0x{a + sz:05X}  ({sz} B)")
     print(f"[elf] payload {len(payload)} B")
+    neon_audit(elf, payload, funcs)
 
     def need(name):
         if name not in syms:

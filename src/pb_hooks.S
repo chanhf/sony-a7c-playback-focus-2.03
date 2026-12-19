@@ -45,25 +45,27 @@ fx_tramp:
     mov     r6, r1
     mov     r5, r0
     sub     sp, #0x14
+    mov     r4, r2               /* 原厂 +12 起还要用 r2(len)：r4 已被上面 push 保存，借来护住 */
     movs    r0, #T_FSREAD12
-    bl      fx_ptr
+    bl      fx_ptr               /* 可能踩 r0-r3/r12；r0=原厂 Fsys_Read+12 地址 */
     mov     r12, r0
-    ldr     r1, =0x40edc
+    mov     r2, r4
+    movw    r1, #0x0edc          /* 原厂 0x1908e 的 ldr r1,[pc,#0x1fc] 取到的字面量 */
+    movt    r1, #0x0004
     bx      r12
     .size fx_tramp, .-fx_tramp
 
-    .thumb_func
-    .type fx_post, %function
 fx_post:
-    /* 进这里时 sp=sp_T（TRAMP 帧已被原厂 epilogue 弹掉），r0=Fsys_Read 返回值 */
+    /* 进这里时 sp=sp_E（ENTRY 帧底：r0@0 r1@4 r2@8 r3@12 r4@16 r5@20 r6@24 r7@28 lr@32），
+     * r0=Fsys_Read 返回值。再 push 20 B -> sp_2=sp_E-0x14：
+     *   ENTRY 帧 r1(buf) = [sp,#0x18]，r2(len) = [sp,#0x1c]                        */
     push    {r4, r5, r6, r7, lr}
     mov     r4, r0
-    ldr     r0, [sp, #0x38]      /* ENTRY 帧 r1 = buf */
-    ldr     r1, [sp, #0x3c]      /* ENTRY 帧 r2 = len */
+    ldr     r0, [sp, #0x18]      /* ENTRY 帧 r1 = buf */
+    ldr     r1, [sp, #0x1c]      /* ENTRY 帧 r2 = len */
     bl      probe_after_read
-    mov     r0, r4
-    pop     {r4, r5, r6, r7, lr}
-    add     sp, sp, #0x24        /* -> ENTRY 帧底 */
+    mov     r0, r4               /* r0 = Fsys_Read 返回值原样带回 */
+    pop     {r4, r5, r6, r7, lr} /* sp 回到 sp_E */
     ldr     r1, [sp, #4]
     ldr     r2, [sp, #8]
     ldr     r3, [sp, #0xc]
@@ -72,7 +74,7 @@ fx_post:
     ldr     r6, [sp, #0x18]
     ldr     r7, [sp, #0x1c]
     ldr     lr, [sp, #0x20]
-    add     sp, sp, #0x24
+    add     sp, sp, #0x24        /* sp_E -> 调用者 sp */
     bx      lr
     .size fx_post, .-fx_post
 
@@ -81,15 +83,16 @@ fx_post:
     .thumb_func
     .type fx_hook1_entry, %function
 fx_hook1_entry:
+    /* 进这里时原厂刚做过 mov r0,r6，r0-r3 都是 0x6183a4 要用的实参，必须原样交给它；
+     * 中间要 bl 两个 C 函数（fx_attach / fx_ptr），故先整组保存、事后整组恢复。 */
     push    {r0, r1, r2, r3, r4, lr}
     bl      fx_attach
-    add     sp, sp, #24
     movs    r0, #T_HOOK1_ORIG
-    bl      fx_ptr
+    bl      fx_ptr               /* r0 = 原厂 bl 目标 libObj+0x6183a4|1 */
     mov     r12, r0
-    adr.w   r0, fx_hook1_ret
-    adds    r0, r0, #1
-    mov     lr, r0
+    pop     {r0, r1, r2, r3, r4, lr}
+    adr.w   lr, fx_hook1_ret
+    adds    lr, lr, #1
     bx      r12
     .size fx_hook1_entry, .-fx_hook1_entry
 

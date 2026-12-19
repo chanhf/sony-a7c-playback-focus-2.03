@@ -10,9 +10,9 @@ Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF
 - **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
   及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
   —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
-- 产物：`build/回放焦点显示.mod`（9676 B，sha256 `4324b89c…9782a4d363`，code 9216 B，bss 6232 B，2 hooks，43 relocs）
-- 状态：**离线验证全部通过**（mt2mod 严格自检 + 模块复核 + C 版解析器 500/500 对齐）；
-  RAM 注入版 v14 已真机验收；**SD 模块形态待上机验收**（见 DELIVERY.md「上机步骤」）。
+- 产物：`build/回放焦点显示.mod`（9548 B，sha256 `e99d6810…be67733`，code 9088 B，bss 6224 B，2 hooks，43 relocs）
+- 状态：**离线验证全部通过**（mt2mod 严格自检 + 模块复核 + NEON/ISA 审计 + C 版解析器对齐）；
+  RAM 注入版 v14 已真机验收；**SD 模块形态待上机验收**（第一版一点触摸就崩已修，见下「踩过的坑」与 DELIVERY.md §7）。
 
 > 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
 > 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
@@ -88,7 +88,7 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 
 RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址），换次开机必错位。模块版改为：
 
-- **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode`）；
+- **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode -Xclang -target-feature -Xclang -neon`）；
 - 所有库地址集中在 `g_tbl[43]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
   初值 = 构建会话（`offsets/maps_live35.txt`）运行时地址；
   `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（43 条，4 个库）。
@@ -109,9 +109,19 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
 - **zig cc 默认带 `--gc-sections`**：没被引用的 `fx_mod_on/off`（只被 build 脚本按符号值引用）会被删 →
   linker 脚本 `KEEP(*(.text.fx_mod_on .text.fx_mod_off))`（并去掉 `--gc-sections` 选项也没用，zig 仍默认传）。
 - **clang `-fPIC` 的常量池在 `.text` 里**（`ldr/vldr [pc,#imm]` 的字面量，如 double 180.0 / 除法魔数）：
-  整段线性反汇编会中途停下。构建脚本按函数符号扫 PC 相对加载 → 把 206 个池槽（18 段）作为
+  整段线性反汇编会中途停下。构建脚本按函数符号扫 PC 相对加载 → 把 205 个池槽（16 段）作为
   `--data` 不透明数据区喂给 mt2mod；**mt2mod 为此增强**：`--data` 区间在反汇编/边界/覆盖检查里分段跳过
   （`seg_split/disasm_map/scan_*` 支持 `data_ranges`），selftest 基线（2172 B / `0c13cfe5…`）不变。
+- **真机无 NEON，但 zig cc 的 `-mcpu=cortex_a5 -mfpu=vfpv3-d16` 挡不住 NEON（2026-12-20，B29）**：
+  第一版模块一触屏就崩——`/proc/cpuinfo` 是 ARM-CXD900X0 / Cortex-A5（0xc05），Features 只有
+  `vfpv3d16/vfpv4`、**没有 neon**，而 zig cc 仍按 +neon 编（ELF `.ARM.attributes` 标 `Advanced_SIMD_arch=2`，
+  `memset` 内联成 `vst1.8 {d16,d17}`/`vst1.64`）。必须显式 `-Xclang -target-feature -Xclang -neon`
+  （同源文件 74 条 v* → 0 条）；`tools/build_pbfocus_mod.py` 已内置 `neon_audit`（断言属性无 `0c 02` +
+  沿控制流可达性扫 NEON，线性扫会被内联字面量池误报）。
+- **手写钩子汇编纪律（2026-12-20，B30–B33）**：hook1 入口要把 r0–r3 原样交给原厂 `0x6183a4`
+  （先 `bl fx_attach`/`fx_ptr` 到 r12，再 `pop {r0-r3,r4,lr}`）；`fx_post` 的 buf/len 在 `[sp,#0x18]/[sp,#0x1c]`
+  （push 20 B 后），尾段只 `add sp,#0x24` 一次；`fx_tramp` 调 `fx_ptr` 前要护住 r2(len)（`mov r4,r2`），
+  `movw/movt r1=0x40edc` 不留字面量池。
 - **`-fPIC` 不能出现 `.got/.plt`**（构建脚本断言）：静态数据 `static`、导出函数 `hidden + noinline`；
   取函数地址（`g_vt[34]=&fx_tick`）由链接期常量解析，无动态重定位。
 - **`g_tbl` 必须 `volatile`**：否则 clang 会把表项常量折叠回 `movw/movt` 立即数，重定位就丢了。
