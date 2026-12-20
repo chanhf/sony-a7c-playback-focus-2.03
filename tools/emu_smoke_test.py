@@ -95,7 +95,16 @@ class Emu:
         _v = _a + 1   # 与原厂一致：vtable 指针为奇数（Thumb 位），orig[32] 是奇地址非对齐 LDR
         self.uc.mem_write(_a, struct.pack("<I", (_v << 8) & 0xffffffff))
         # g_tbl 重定位
-        tbl = b"".join(struct.pack("<I", DATA_IDX[i] if i in DATA_IDX else STUB + i * 8 + 1) for i in range(N))
+        # 第44轮：假 ViewManager 图层栈（DAT+0x380 起）——cnt=1；layer_mgr→nl=1；layers[0]→node(cur=0)；
+        # entries[0].viewObj.vptr == T_VSPB( DAT+0x560 ) → 顶层视图就是 ViewSinglePb → 门控放行。
+        #   T_VM  → DAT+0x580（该地址存 vm 指针）
+        #   T_VSPB→ DAT+0x560（假 vtable 地址）
+        VMREL = {T["VM"]: DAT + 0x580, T["VSPB"]: DAT + 0x560}
+        for _off, _val in ((0x380, 1), (0x380 + 0x14, DAT + 0x3C0), (0x380 + 0x20, DAT + 0x400),
+                           (0x380 + 0x68, DAT + 0x500), (0x3C0, 1), (0x500, DAT + 0x520),
+                           (0x520, 0), (0x400 + 4, DAT + 0x540), (0x540, DAT + 0x560), (0x580, DAT + 0x380)):
+            self.uc.mem_write(DAT + _off, struct.pack("<I", _val))
+        tbl = b"".join(struct.pack("<I", DATA_IDX[i] if i in DATA_IDX else (VMREL[i] if i in VMREL else STUB + i * 8 + 1)) for i in range(N))
         self.uc.mem_write(CODE + S("g_tbl"), tbl)
         # 数据
         self.uc.mem_write(DAT + 0x00, struct.pack("<I", 1))

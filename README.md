@@ -6,12 +6,12 @@ Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF
 `flags=0xC` = RELOC | AUTO_ON 默认开启）。**不刷固件、不改 flash，断电即恢复原厂。**
 
 - 机身：ILCE-7C，FW `2.03`，build `39119_08.2026013101`
-- 目标进程：`im.elf`，宿主库 `libInfraFsys.so` / `libObj.so` / `viewUnified2.so` / `libdig_level.so`
+- 目标进程：`im.elf`，宿主库 `libInfraFsys.so` / `libObj.so` / `viewUnified2.so` / `libdig_level.so` / `viewUnified6.so`
 - **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
   及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
   —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
-- 产物：`build/回放焦点显示.mod`（13740 B，sha256 `f527795e…a113`，code 13232 B，bss 8384 B，3 hooks，45 relocs）
-- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页隐藏。
+- 产物：`build/回放焦点显示.mod`（14312 B，sha256 `4559c51a…5bb8`，code 13736 B，bss 8392 B，3 hooks，54 relocs）
+- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收；2026-12-21 加入 ViewManager 层栈门控并摘除三只诊断钩子后再次真机验收）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页/删除确认/发送到手机隐藏、按 fn 放大（ViewZoomPb）自动隐藏且退出放大后绿框回来、回取景对焦不崩。
 
 > 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
 > 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
@@ -57,7 +57,8 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 | 4 | 横竖持自动切换：读 `libdig_level` 的 roll（double，`|roll|>45°`）→ 框 12×18 并按原厂画面旋转重定标居中 | ✅ |
 | 5 | JPG + ARW 都支持（JPEG APP1 Exif 与裸 TIFF 同一解析器；C 版离线对齐 500/500） | ✅ |
 | 6 | 切格式（RAW↔JPG，缓存命中不重读盘）不串位：`Fsys_Open` 路径分类 + 按「格式+文件名」记录表选焦点 | ✅ 真机验收 |
-| 7 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、45 条 RLC1 重定位、AUTO_ON、3 钩） | ✅ 真机验收 |
+| 7 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、54 条 RLC1 重定位、AUTO_ON、3 钩） | ✅ 真机验收 |
+| 8 | 页面门控＝ViewManager 层栈（照上游 ZVE10-Plugin）：顶层活跃视图必须是 `ViewSinglePb`（vtable `vu2+0xb115a8`）才显示 → 删除确认框 / 发送到手机框 / **按 fn 放大（ViewZoomPb）** 自动无框，退回全览自动回来 | ✅ 真机验收 |
 
 ---
 
@@ -73,6 +74,10 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 3. **当前显示的格式/文件**：`libInfraFsys.so+0x1e57c` `Fsys_Open` 入口的路径参数 `A:\DCIM\...\DSCxxxxx.JPG/.ARW`
    （照上游 ZVE10-Plugin 的 fopen 后缀分类）。切格式命中缓存时相机不调 `Fsys_Read` 但一定调 `Fsys_Open`。
 4. **横竖持**：`libdig_level.so` rw `+0x3c8` 的 double roll。
+5. **当前视图（页面门控）**：`pViewManager = *(u32*)(libObj+0x148d34c)`；从最顶层往下扫，找第一个有 `cur_idx < cnt` 的 layer →
+   `entries[cur_idx].viewObj` → `vptr`；只有 `vptr == viewUnified2+0xb115a8`（`ViewSinglePb`）才显示。
+   删除确认 / 发送到手机对话框压在更高层上、按 fn 放大是 `ViewZoomPb`（vtable `vu2+0xb82958`）→ 都不显示。
+   判据照上游 ZVE10-Plugin `zvp_menu_touch_is_single_pb_preview()`（读 ViewManager 图层栈）。
 
 ### 三个钩子（模块版）
 
@@ -101,9 +106,9 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址），换次开机必错位。模块版改为：
 
 - **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode -Xclang -target-feature -Xclang -neon`）；
-- 所有库地址集中在 `g_tbl[45]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
+- 所有库地址集中在 `g_tbl[54]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
   初值 = 构建会话（`offsets/maps_live35.txt`）运行时地址；
-  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（45 条，4 个库）。
+  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（54 条，5 个库：libObj / viewUnified2 / libInfraFsys / libdig_level / viewUnified6）。
   core 加载时按本次开机实际基址重算（`bias = 实际基址 − ref_lo`）。
 - 代码侧所有库调用/读数据都经 `g_tbl[i]`（汇编入口 `fx_hook0_entry/fx_hook1_entry` 也是 PC 相对 `adr` + 经 `fx_ptr(i)` 取表项）；
 - 自身状态（`g_scr`、`g_ticker`、`g_vt`、`g_cw`、各种 counter）在模块 **bss**（core 分配并清零）。
@@ -151,6 +156,14 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
   真机对齐陷阱崩（emu 不挑对齐查不出）。读外部缓冲一律 `volatile const u8 *q` 逐字节拼。
 - **菜单页也露绿框（第三十七轮）**：回放里按 MENU 时 `getCurrentViewPbBase()` 仍 0x10、`isPlaybackOpen()` 仍 1；
   加 `getMenuExistenceStatus()`（同一状态字 bit1）门控。
+- **对话框/放大页仍有框（第四十四~四十六轮）**：状态字在删除确认框/发送到手机框/按 fn 放大时都不变。
+  照上游 ZVE10-Plugin 的 `get_topmost_pb_view_ex()` 读 ViewManager 层栈：顶层 view 的 vptr 不是 `ViewSinglePb`
+  就隐藏（`ViewZoomPb` 放大页天然被排除）。
+- **诊断钩子引发崩溃（第四十六~四十七轮，已摘除）**：为查「退出放大崩 / 回取景对焦崩」临时加的三只诊断钩子
+  （`ViewCautionToInstance` / `createLayer` / `ViewExecuteConfirmDlgToInstance`）中，`fx_hook3_entry` 续点后
+  `blx op_new` 前漏恢复 `r0=0x18c`（寄存器里成了 T_VCONT 地址）→ 退出放大时崩。三只诊断钩子全删（只留 hook0/1/2）
+  后回放放大进出 3 次、横竖切换、回取景对焦均不再崩。教训：**调试钩子也必须逐条核对被替换指令的寄存器语义，
+  查完即删，不留常驻**；RAM 注入验证同 boot 不重复 attach（第 47 轮 pid 巧合 162 曾让 `same_boot` 误判）。
 - **构建脚本假常量池槽（B37）**：`const_pool_slots()` 若按函数体线性反汇编，扫进函数末尾字面量池后会错位译出假的
   `ldr [pc]` → 假 `--data` 槽可能落在真 32 位指令中间 → mt2mod 报「整段 code 可干净反汇编」失败。
   已改为控制流遍历（同 `neon_audit`），不再踩池。
@@ -203,6 +216,6 @@ zig cc -O1 -w -o build\host_probe_test.exe tools\host_probe_test.c
 
 ## 七、已知限制
 
-- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 45 项 + 三个 hook）。
+- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 54 项 + 三个 hook）。
 - 依赖 mlv2 core 的 SMOD v2 支持（含 `AUTO_ON`、`RLC1`、bss）。
 - 已真机验收（SD 模块形态）；若其它机身异常，回滚方式见 `DELIVERY.md`（删掉 SD 上的 `.mod` 重启即可）。

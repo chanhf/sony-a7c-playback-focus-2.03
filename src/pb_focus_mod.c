@@ -43,6 +43,9 @@ typedef uintptr_t  uptr;
 #ifndef PB_DLROLL
 #define PB_DLROLL 0x0e4423c8u
 #endif
+#ifndef PB_VU6
+#define PB_VU6    0x13d53000u   /* viewUnified6.so（ViewExecuteConfirmDlg —— 通用执行确认对话框视图，第42轮） */
+#endif
 
 /* ---------- 指针表（运行时地址初值；mt2mod 转成 link 值 + RLC1） ---------- */
 #include "pb_tbl.h"
@@ -94,7 +97,22 @@ static volatile u32 g_tbl[T_N] = {
     [T_DL_ROLL]         = PB_DLROLL,
     [T_FSOPEN12]        = PB_FSYS + 0x1e588u + 1u,       /* Fsys_Open + 12（hook2 = Fsys_Open 入口） */
     [T_GET_MENU]        = PB_VU2 + 0x04a4025u,           /* getMenuExistenceStatus：读状态字 bit1（菜单/弹窗打开时=1） */
+    [T_GET_CAUTION]     = PB_VU2 + 0x04a4ae5u,           /* getCautionModeStatus：读状态字 bit14（caution/消息确认对话框打开=1） */
+    [T_VCONT]           = PB_VU2 + 0x21fc52u + 1u,       /* ViewCautionToInstance 续点 0x21fc52（Thumb 位；hook3 8B patch 后跳这里） */
+    [T_LKM_NUM]         = PB_LIBOBJ + 0x149261u,         /* LkmLayerinfoIF::GetLogicalLayerNum（Thumb 位自带） */
+    [T_LKM_VIS]         = PB_LIBOBJ + 0x14927du,         /* LkmLayerinfoIF::IsVisibleLayer(int) */
+    [T_CLCONT]          = PB_LIBOBJ + 0x617244u + 1u,    /* WidgetSystem::createLayer 续点 0x617244（hook4 8B patch 后跳这里） */
+    [T_ECD]             = PB_VU6 + 0x5249du,             /* ViewExecuteConfirmDlgToInstance（Thumb 位自带） */
+    [T_ECDCONT]         = PB_VU6 + 0x524a4u + 1u,        /* ViewExecuteConfirmDlgToInstance 续点 0x524a4（hook5 8B patch 后跳这里） */
+    [T_VM]              = PB_LIBOBJ + 0x148d34cu,        /* pViewManager 全局指针（第44轮：ViewManager 图层栈门控） */
+    [T_VSPB]            = PB_VU2 + 0x0b115a8u,           /* ViewSinglePb vtable：和 view 对象 +0 的 vptr 比较 */
 };
+
+/* 第47轮：删除第40–42轮的三只诊断钩子（hook3 ViewCautionToInstance / hook4 WidgetSystem::createLayer /
+   hook5 ViewExecuteConfirmDlgToInstance）及其计数器 —— 三个候选门控真机都已证伪（VCAUT 恒 0、ECD 恒 0、
+   CL 只在进回放翻一次），上游 ZVE10-Plugin 也没有这类视图工厂钩子（它只读 ViewManager 图层栈）。
+   hook3 的汇编入口还留着一处 r0 未恢复的 bug（续点要 r0=0x18c，实际成了续点地址 → op_new 巨值必崩），
+   留着纯属隐患；页面门控由第44/45轮的 ViewManager 层栈门控（vm_gate_single_pb）全权负责。 */
 
 /* 汇编钩子入口（pb_hooks.S）通过它取表项（PC 相对调用，不经过 GOT） */
 __attribute__((visibility("hidden"), noinline))
@@ -106,6 +124,7 @@ u32 fx_ptr(u32 i)
 /* ---------- 类型（与 RAM 版一致；float 实参按 AAPCS softfp，见 B25） ---------- */
 typedef int (*fn_osal_valloc)(u32 id, u32 *out, u32 sz, u32 fl);
 typedef int (*fn_ret_int)(void);
+typedef int (*fn_ret_int1)(int);
 typedef void (*fn_void)(void *);
 typedef void (*fn_bool)(void *, int);
 typedef void (*fn_ctor)(void *);
@@ -591,7 +610,8 @@ static volatile u32 g_dbg3[16];
 static u32 g_ore_t, g_ore_cnt;
 static u32 g_v9_init, g_fbw, g_fbh, g_prt, g_vp, g_loe, g_chg, g_inh;
 static u32 g_pv_init, g_pv_b, g_pv_m;
-static u32 g_rot, g_rot_drawn, g_tr_vsig, g_tr_vsl, g_menu;
+static u32 g_rot, g_rot_drawn, g_tr_vsig, g_tr_vsl, g_menu, g_caut, g_vm_gate;
+static u32 g_lkm_last;   /* 第41轮 LKM 位图日志去重 */
 static void *g_sys;
 static u32 g_gfx, g_bmp, g_rid, g_pitch, g_rowpx;
 static u8 *g_bits;
@@ -953,6 +973,41 @@ void fx_open_hit(const char *path)
     }
 }
 
+/* 第44轮：按上游 ZVE10-Plugin 的思路读 ViewManager 图层栈（zvp_menu_touch_is_single_pb_preview）：
+   从最顶层往下扫，最顶上那个「有 cur_idx」的层决定当前视图；只有当前视图是 ViewSinglePb
+   （单张回放全览）才允许画框 —— 删除确认 / 发送到手机对话框会压在更高的层上 → 隐藏。
+   A7C 现场（2026-12-21，vu2 基址 0x16a43000 的 boot）：
+     vm=*(u32*)(libObj+0x148d34c)；cnt=*(u32*)vm(=42)；layer_mgr=*(u32*)(vm+0x14)（+0=层数=4）；
+     entries=*(u32*)(vm+0x20)（每项 16B：{w, viewObj, id, e4}）；layers=*(u32*)(vm+0x68)（4 个节点指针）；
+     layer 节点 +0=cur_idx（0xffffffff=空）；view 对象 +0=vptr（+4=state）。
+     全览：layer[1].cur=14 → entries[14].viewObj.vptr == vu2+0xb115a8 (ViewSinglePb)
+     删除确认框：layer[1].cur=-1、layer[2].cur=32 → slot32 的视图 vptr=viewUnified5 vtable（非 ViewSinglePb） */
+static u32 vm_gate_single_pb(void)
+{
+    u32 vm = *(volatile u32 *)((uptr)g_tbl[T_VM]);
+    if (!vm) return 0u;
+    u32 cnt = *(volatile u32 *)((uptr)vm);
+    if (cnt == 0u || cnt > 128u) return 0u;
+    u32 lm = *(volatile u32 *)((uptr)(vm + 0x14u));
+    if (!lm) return 0u;
+    u32 nl = *(volatile u32 *)((uptr)lm);
+    if (nl == 0u || nl > 16u) return 0u;
+    u32 la = *(volatile u32 *)((uptr)(vm + 0x68u));
+    u32 ent = *(volatile u32 *)((uptr)(vm + 0x20u));
+    if (!la || !ent) return 0u;
+    for (s32 i = (s32)nl - 1; i >= 0; i--) {
+        u32 node = *(volatile u32 *)((uptr)(la + (u32)i * 4u));
+        if (!node) continue;
+        u32 cur = *(volatile u32 *)((uptr)node);
+        if (cur >= cnt) continue;
+        u32 ev = *(volatile u32 *)((uptr)(ent + cur * 16u + 4u));
+        if (!ev) continue;
+        u32 vp = *(volatile u32 *)((uptr)ev);
+        return (vp == (u32)(uptr)g_tbl[T_VSPB]) ? 1u : 0u;
+    }
+    return 0u;
+}
+
 /* ---------- ticker onAnimate ---------- */
 __attribute__((visibility("hidden")))
 void fx_tick(void *self)
@@ -1014,6 +1069,47 @@ void fx_tick(void *self)
             g_last_sig = 0;
             g_dbg[3] = 0;
             return;
+        }
+    }
+    {
+        /* 第44轮：ViewManager 图层栈门控（上游路线）：最顶活跃层的当前视图必须是 ViewSinglePb。
+           删除确认 / 发送到手机等对话框压在更高的 layer 上 → 顶层不是 ViewSinglePb → 隐藏绿框。 */
+        u32 vg = vm_gate_single_pb();
+        g_dbg[26] = vg;
+        if (vg != g_vm_gate) { g_vm_gate = vg; log_num_free("VMG ", vg); }
+        if (!vg && !FORCE_SHOW && !g_force) {
+            if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE vm\n"); }
+            g_last_sig = 0;
+            g_dbg[3] = 0;
+            return;
+        }
+    }
+    {
+        /* 第38轮：删除确认等 caution/消息对话框打开时 PbBase 仍是 0x10、menu bit1 仍 0
+           → 看 getCautionModeStatus（同一状态字 bit14）。对话框挂着时隐藏，关掉后自然重画。 */
+        u32 ct = (u32)((fn_ret_int)(uptr)g_tbl[T_GET_CAUTION])();
+        g_dbg[14] = ct;
+        if (ct != g_caut) { g_caut = ct; log_num_free("CAUT ", ct); }
+        if (ct && !FORCE_SHOW && !g_force) {
+            if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE caut\n"); }
+            g_last_sig = 0;
+            g_dbg[3] = 0;
+            return;
+        }
+    }
+    {
+        /* 第41轮诊断：LkmLayerinfoIF 逻辑层可见位图（只在变化时写 LKM N / LKM B） */
+        u32 n = (u32)((fn_ret_int)(uptr)g_tbl[T_LKM_NUM])();
+        if (n > 32u) n = 32u;
+        u32 bm = 0;
+        for (u32 i = 0; i < n; i++)
+            if (((fn_ret_int1)(uptr)g_tbl[T_LKM_VIS])((int)i) & 1u) bm |= (1u << i);
+        u32 sig = (n << 24) | bm;
+        g_dbg2[15] = bm;
+        if (sig != g_lkm_last) {
+            g_lkm_last = sig;
+            log_num_free("LKM N ", n);
+            log_hex_n("LKM B ", bm);
         }
     }
 

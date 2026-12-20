@@ -46,5 +46,14 @@
 #define T_DL_ROLL          42
 #define T_FSOPEN12         43   /* libInfraFsys+0x1e588（hook2 续点 = Fsys_Open+12，带 Thumb 位） */
 #define T_GET_MENU         44   /* viewUnified2 CmnForUseMultipleViewStatus::getMenuExistenceStatus（状态字 bit1） */
-#define T_N                45
+#define T_GET_CAUTION      45   /* CmnForUseMultipleViewStatus::getCautionModeStatus（状态字 bit14，caution/消息确认对话框打开=1） */
+#define T_VCONT            46   /* viewUnified2 ViewCautionToInstance 续点 0x21fc52|1（hook3 = vu2+0x21fc4a 8B，对话框视图工厂探针） */
+#define T_LKM_NUM          47   /* libObj LkmLayerinfoIF::GetLogicalLayerNum @0x149261（逻辑层数量） */
+#define T_LKM_VIS          48   /* libObj LkmLayerinfoIF::IsVisibleLayer(int) @0x14927d（逻辑层可见位图探针） */
+#define T_CLCONT           49   /* libObj WidgetSystem::createLayer 续点 0x617244|1（hook4 = libObj+0x61723c 8B） */
+#define T_ECD              50   /* viewUnified6 ViewExecuteConfirmDlgToInstance @0x5249d（执行确认对话框视图工厂） */
+#define T_ECDCONT          51   /* viewUnified6 ViewExecuteConfirmDlgToInstance 续点 0x524a4|1（hook5 = vu6+0x5249c 8B） */
+#define T_VM               52   /* libObj pViewManager 全局指针（0x148d34c）→ ViewManager 实例（第44轮 ViewManager 层栈门控） */
+#define T_VSPB             53   /* viewUnified2 ViewSinglePb vtable（0xb115a8）＝和历史 view 对象 +0 的 vptr 比较 */
+#define T_N                54
 #endif
