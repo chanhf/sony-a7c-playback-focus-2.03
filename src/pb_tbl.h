@@ -44,5 +44,7 @@
 #define T_VIEW_PAT         40
 #define T_FSREAD12         41
 #define T_DL_ROLL          42
-#define T_N                43
+#define T_FSOPEN12         43   /* libInfraFsys+0x1e588（hook2 续点 = Fsys_Open+12，带 Thumb 位） */
+#define T_GET_MENU         44   /* viewUnified2 CmnForUseMultipleViewStatus::getMenuExistenceStatus（状态字 bit1） */
+#define T_N                45
 #endif

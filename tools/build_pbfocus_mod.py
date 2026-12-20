@@ -7,7 +7,7 @@
   2) zig objcopy -O binary 取平铺 payload
   3) pyelftools 读符号/段表：g_tbl 数据区等 → --data 区间；bss = __bss_end - __bss_start
   4) 自检（无 .got/.plt、payload 长度 = __bss_start、g_tbl 初值校验 …）
-  5) 调 mt2mod.py 出包（hook0=libInfraFsys Fsys_Read 入口 12B；hook1=libObj +0x6184B4 8B）
+  5) 调 mt2mod.py 出包（hook0=libInfraFsys Fsys_Read 入口 12B；hook1=libObj +0x6184B4 8B；hook2=libInfraFsys Fsys_Open 入口 12B）
      默认写地址台账 modkit/used_addrs.json（避免与常驻模块撞注入点）。
 
 用法：
@@ -47,6 +47,8 @@ HOOK0_RT = BASE_FSYS + 0x19088     # libInfraFsys Fsys_Read 入口
 HOOK0_SZ = 12
 HOOK1_RT = BASE_LIBOBJ + 0x6184b4  # libObj postMousePress 尾部 bl
 HOOK1_SZ = 8
+HOOK2_RT = BASE_FSYS + 0x1e57c     # libInfraFsys Fsys_Open 入口（路径分类：JPG/RAW/其它）
+HOOK2_SZ = 12
 
 MOD_NAME = "回放焦点显示"
 MOD_FILE = "回放焦点显示.mod"
@@ -99,26 +101,74 @@ def elf_scan(path: Path):
 
 def const_pool_slots(payload: bytes, funcs):
     """clang 把 -fPIC 用的常量池（ldr/vldr [pc,#imm] 的字面量）放在函数末尾的
-    .text 内 —— 这些 4 字节不是指令。扫每个函数里的 PC 相对加载，返回这些池槽
-    的 [(lo, hi)]（合并相邻），交给 mt2mod 作 --data 不透明数据区。"""
+    .text 内 —— 这些 4 字节不是指令。沿控制流遍历每个函数里的 PC 相对加载，返回这些池槽
+    的 [(lo, hi)]（合并相邻），交给 mt2mod 作 --data 不透明数据区。
+    第35轮踩坑：旧版按函数体线性扫，扫进池数据后错位译出假的 [pc 加载 → 假槽
+    （0x498 落在 0x496 的 32 位指令 ldrh r3,[r1,#2]! 中间）→ 把真指令劈成两半 → mt2mod
+    「整段 code 可干净反汇编」失败。改成控制流遍历后不再踩池。"""
+    import re as _re
     from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
     md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    bcc_re = _re.compile(r"^b(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(\.w)?$")
+
+    def tgt_of(op):
+        try:
+            return int(op.rsplit("#", 1)[-1].strip(), 0)
+        except ValueError:
+            return None
+
     slots = set()
-    for s, sz in funcs:
-        if s >= len(payload):
+    seen = set()
+    for s0, sz0 in funcs:
+        if s0 >= len(payload):
             continue
-        for i in md.disasm(payload[s:s + sz], s):
-            if "[pc" not in i.op_str:
-                continue
-            if not (i.mnemonic.startswith("ldr") or i.mnemonic.startswith("vldr")):
-                continue
-            try:
-                imm = int(i.op_str.split("#")[-1].rstrip("]").strip(), 0)
-            except ValueError:
-                continue
-            t = ((i.address + 4) & ~3) + imm
-            if 0 <= t <= len(payload) - 4:
-                slots.add(t)
+        limit = min(s0 + sz0, len(payload))
+        stack = [s0]
+        while stack:
+            pc = stack.pop()
+            while s0 <= pc < limit and pc not in seen and (pc & 1) == 0:
+                seen.add(pc)
+                ins = next(md.disasm(payload[pc:pc + 4], pc), None)
+                if ins is None:
+                    break
+                if "[pc" in ins.op_str and (ins.mnemonic.startswith("ldr") or ins.mnemonic.startswith("vldr")):
+                    try:
+                        imm = int(ins.op_str.split("#")[-1].rstrip("]").strip(), 0)
+                    except ValueError:
+                        imm = None
+                    if imm is not None:
+                        t = ((ins.address + 4) & ~3) + imm
+                        if 0 <= t <= len(payload) - 4:
+                            slots.add(t)
+                mn, op, sz = ins.mnemonic, ins.op_str, ins.size
+                regs = [x.strip() for x in op.replace("{", "").replace("}", "").split(",")]
+                if mn.startswith(("bx", "tb")) or "pc" in regs:
+                    break
+                if mn.startswith("bl") and not mn.startswith("blx") and "#" in op:
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)
+                    pc += sz
+                    continue
+                if mn.startswith("cb") and "#" in op:
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)
+                    pc += sz
+                    continue
+                if mn in ("b", "b.w", "bal"):
+                    t = tgt_of(op)
+                    if t is None:
+                        break
+                    pc = t
+                    continue
+                if bcc_re.match(mn):
+                    t = tgt_of(op)
+                    if t is not None and s0 <= t < limit:
+                        stack.append(t)
+                    pc += sz
+                    continue
+                pc += sz
     merged = []
     for t in sorted(slots):
         if merged and merged[-1][1] == t:
@@ -251,7 +301,7 @@ def main() -> int:
 
     # ---- 3. g_tbl 校验 ----
     g_tbl = need("g_tbl")
-    n_expect = 43
+    n_expect = 45
     vals = list(struct.unpack_from(f"<{n_expect}I", payload, g_tbl))
     # 期望表：从源码初始值里抽取（PB_LIBOBJ+0x.. / PB_VU2+0x.. / PB_FSYS+0x..+1 / PB_DLROLL）
     src = (SRC / "pb_focus_mod.c").read_text(encoding="utf-8")
@@ -273,6 +323,7 @@ def main() -> int:
 
     hooks = {"fx_hook0_entry": need("fx_hook0_entry") & ~1,
              "fx_hook1_entry": need("fx_hook1_entry") & ~1,
+             "fx_hook2_entry": need("fx_hook2_entry") & ~1,
              "fx_mod_on": need("fx_mod_on") & ~1,
              "fx_mod_off": need("fx_mod_off") & ~1,
              "fx_tick": need("fx_tick") & ~1}
@@ -285,6 +336,7 @@ def main() -> int:
            "--payload", str(binp), "--maps", str(MAPS), "--lib-root", LIB_ROOT,
            "--hook", f"{HOOK0_RT:#x}:{HOOK0_SZ}:{hooks['fx_hook0_entry']:#x}",
            "--hook", f"{HOOK1_RT:#x}:{HOOK1_SZ}:{hooks['fx_hook1_entry']:#x}",
+           "--hook", f"{HOOK2_RT:#x}:{HOOK2_SZ}:{hooks['fx_hook2_entry']:#x}",
            "--on", f"{hooks['fx_mod_on']:#x}",
            "--off", f"{hooks['fx_mod_off']:#x}",
            "--name", MOD_NAME, "--flags", f"{FLAGS:#x}", "--bss", f"{bss:#x}",

@@ -63,6 +63,7 @@ fx_post:
     mov     r4, r0
     ldr     r0, [sp, #0x18]      /* ENTRY 帧 r1 = buf */
     ldr     r1, [sp, #0x1c]      /* ENTRY 帧 r2 = len */
+    ldr     r2, [sp, #0x14]      /* ENTRY 帧 r0 = fd（第30轮诊断日志用） */
     bl      probe_after_read
     mov     r0, r4               /* r0 = Fsys_Read 返回值原样带回 */
     pop     {r4, r5, r6, r7, lr} /* sp 回到 sp_E */
@@ -104,6 +105,41 @@ fx_hook1_ret:
     bl      fx_ptr
     bx      r0
     .size fx_hook1_ret, .-fx_hook1_ret
+
+/* ================= hook2：libInfraFsys +0x1e57c Fsys_Open 入口（12B 补丁） =================
+ * 第33轮诊断：切格式时 Fsys_Open 是否被调（上游 ZVE10-Plugin 就是靠 fopen 路径后缀判 RAW→清框）。
+ * 原厂 12 字节（0x1e57c）：2de9f043 push.w {r4,r5,r6,r7,r8,sb,lr} / 0d46 mov r5,r1 /
+ *     3949 ldr r1,[pc,#0xe4](=0x3d3c4) / 85b0 sub sp,#0x14 / 0446 mov r4,r0
+ * 续点 0x1e588（movs r0,#1），g_tbl[T_FSOPEN12] = PB_FSYS+0x1e588+1。
+ * 入口先 push 24B 调 fx_open_hit(path)（只记次数+路径），再跳 fx_tramp2 复刻序言进原厂 +12。 */
+    .global fx_hook2_entry
+    .thumb_func
+    .type fx_hook2_entry, %function
+fx_hook2_entry:
+    push    {r0, r1, r2, r3, r4, lr}
+    ldr     r0, [sp]              /* 原 r0 = path */
+    bl      fx_open_hit
+    pop     {r0, r1, r2, r3, r4, lr}
+    adr.w   r12, fx_tramp2
+    adds    r12, r12, #1
+    bx      r12
+    .size fx_hook2_entry, .-fx_hook2_entry
+
+    .thumb_func
+    .type fx_tramp2, %function
+fx_tramp2:
+    push.w  {r4, r5, r6, r7, r8, sb, lr}   /* 原厂 0x1e57c */
+    mov     r5, r1                          /* 原厂 0x1e580 */
+    mov     r4, r0                          /* 原厂 0x1e586 */
+    mov     r8, r2                          /* 原厂 0x1e58a（提前；fx_ptr 会踩 r2） */
+    sub     sp, #0x14                       /* 原厂 0x1e584 */
+    movs    r0, #T_FSOPEN12
+    bl      fx_ptr
+    mov     r12, r0
+    movw    r1, #0xd3c4                     /* 原厂 0x1e582 的 ldr r1,[pc,#0xe4] 字面量 */
+    movt    r1, #0x0003
+    bx      r12
+    .size fx_tramp2, .-fx_tramp2
 
 /* ================= 内联 syscall 助手（C 侧 Thumb 模式禁写 r7，放汇编里做） ================= */
     .global fx_sys3

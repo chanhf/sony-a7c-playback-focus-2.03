@@ -10,9 +10,8 @@ Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF
 - **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
   及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
   —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
-- 产物：`build/回放焦点显示.mod`（9548 B，sha256 `e99d6810…be67733`，code 9088 B，bss 6224 B，2 hooks，43 relocs）
-- 状态：**离线验证全部通过**（mt2mod 严格自检 + 模块复核 + NEON/ISA 审计 + C 版解析器对齐）；
-  RAM 注入版 v14 已真机验收；**SD 模块形态待上机验收**（第一版一点触摸就崩已修，见下「踩过的坑」与 DELIVERY.md §7）。
+- 产物：`build/回放焦点显示.mod`（13740 B，sha256 `f527795e…a113`，code 13232 B，bss 8384 B，3 hooks，45 relocs）
+- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页隐藏。
 
 > 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
 > 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
@@ -54,29 +53,42 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 |---|---|---|
 | 1 | 回放**单张全览**显示对焦框（绿框 18×12，无中心点） | ✅（RAM v14 真机验收） |
 | 2 | 只解析 Sony MakerNote `0x2027`（refW,refH,focusX,focusY）→ 映射到 640×480 显示坐标 | ✅ |
-| 3 | 相册索引/预览页（pvb≠0x10）不显示 | ✅ |
+| 3 | 相册索引/预览页（pvb≠0x10）不显示；菜单/弹窗打开（状态字 bit1，`getMenuExistenceStatus`）也隐藏 | ✅ |
 | 4 | 横竖持自动切换：读 `libdig_level` 的 roll（double，`|roll|>45°`）→ 框 12×18 并按原厂画面旋转重定标居中 | ✅ |
 | 5 | JPG + ARW 都支持（JPEG APP1 Exif 与裸 TIFF 同一解析器；C 版离线对齐 500/500） | ✅ |
-| 6 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、43 条 RLC1 重定位、AUTO_ON） | ✅ 离线全检；⏳ 真机 SD 验收 |
+| 6 | 切格式（RAW↔JPG，缓存命中不重读盘）不串位：`Fsys_Open` 路径分类 + 按「格式+文件名」记录表选焦点 | ✅ 真机验收 |
+| 7 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、45 条 RLC1 重定位、AUTO_ON、3 钩） | ✅ 真机验收 |
 
 ---
 
 ## 三、机制
 
-### 三个数据源（全部运行时现读，不写死）
+### 四个数据源（全部运行时现读，不写死）
 
 1. **对焦点**：`Fsys_Read` 读出的文件头里 EXIF → IFD0 → ExifIFD → MakerNote（`0x927c`）→
    - `0x2027`：`refW, refH, focusX, focusY`（4×u16）
    - `0x2037`：`fw, fh`（对焦框尺寸，2×u16）
-2. **页面状态**：`viewUnified2.so+0x4a479d` `getCurrentViewPbBase()` == `0x10` 才显示（单张全览）。
-3. **横竖持**：`libdig_level.so` rw `+0x3c8` 的 double roll。
+2. **页面状态**：`viewUnified2.so+0x4a479d` `getCurrentViewPbBase()` == `0x10` 才显示（单张全览）；
+   `viewUnified2.so+0x4a4025` `getMenuExistenceStatus()`（同一状态字 bit1）== 0 才显示（菜单/弹窗打开时隐藏）。
+3. **当前显示的格式/文件**：`libInfraFsys.so+0x1e57c` `Fsys_Open` 入口的路径参数 `A:\DCIM\...\DSCxxxxx.JPG/.ARW`
+   （照上游 ZVE10-Plugin 的 fopen 后缀分类）。切格式命中缓存时相机不调 `Fsys_Read` 但一定调 `Fsys_Open`。
+4. **横竖持**：`libdig_level.so` rw `+0x3c8` 的 double roll。
 
-### 两个钩子（模块版）
+### 三个钩子（模块版）
 
 | 钩子 | 位置 | 打掉 | 作用 |
 |---|---|---|---|
-| hook0 | `libInfraFsys.so+0x19088`（`Fsys_Read` 入口） | 12 B（`push.w {r4-r11,lr}; mov r6,r1; ldr r1,[pc,#0x1fc]; sub sp,#0x14; mov r5,r0`） | 入口跳 `fx_hook0_entry` → 放回原厂序言（`fx_tramp`）→ 回跳 `Fsys_Read+12`；原厂 epilogue 的 `pop … pc` 回到 `fx_post`：调用 C 版 `probe_after_read(buf,len)` 解析 EXIF 写模块 bss `g_scr`，保留返回值原样返回 |
-| hook1 | `libObj.so+0x6184B4`（`postMousePress` 尾部 `bl 0x6183A4`） | 8 B（连同下一条 `add.w r7,r7,#0x14`） | `fx_hook1_entry` → `fx_attach()` 建 ticker 心跳层 → 跳原厂 bl 目标；`fx_hook1_ret` 补回 `add.w r7,r7,#0x14` 再跳 `libObj+0x6184BC` |
+| hook0 | `libInfraFsys.so+0x19088`（`Fsys_Read` 入口） | 12 B（`push.w {r4-r11,lr}; mov r6,r1; ldr r1,[pc,#0x1fc]; sub sp,#0x14; mov r5,r0`） | 入口跳 `fx_hook0_entry` → 放回原厂序言（`fx_tramp`）→ 回跳 `Fsys_Read+12`；原厂 epilogue 的 `pop … pc` 回到 `fx_post`：调用 C 版 `probe_after_read(buf,len)` 解析 EXIF 写 `g_scr` 槽 + 照片记录表 `g_media`，保留返回值原样返回 |
+| hook1 | `libObj.so+0x6184B4`（`postMousePress` 尾部 `bl 0x6183A4`） | 8 B（连同下一条 `add.w r7,r7,#0x14`） | `fx_hook1_entry` → `fx_attach()` 建 ticker 心跳层（兜底；AUTO_ON 时 core 在 UI 线程调 `on()` 已 attach）→ 跳原厂 bl 目标；`fx_hook1_ret` 补回 `add.w r7,r7,#0x14` 再跳 `libObj+0x6184BC` |
+| hook2 | `libInfraFsys.so+0x1e57C`（`Fsys_Open` 入口） | 12 B（`push.w {r4,r5,r6,r7,r8,sb,lr}; mov r5,r1; ldr r1,[pc,#0xe4]; sub sp,#0x14; mov r4,r0`） | `fx_hook2_entry` → `fx_open_hit(path)` 路径分类（DCIM 且非 THMBNL：`.jpg/.jpeg/.jpe`→JPG、`.arw`→RAW、其它→隐藏；非 DCIM 忽略）→ `fx_tramp2` 复原序言（含 `mov r8,r2`、`movw/movt r1=0x3d3c4`）→ 回跳 `Fsys_Open+0x1e588` |
+
+### 切格式/翻页怎么选焦点（记录表）
+
+- `fx_open_hit` 记下 `g_cur_kind`（1=JPG 2=RAW 3=其它）和 `g_name[kind]`＝文件名 stem 的小写 FNV-1a 哈希。
+- probe 解析提交（POK / PF 无焦点）时写入 `g_media[32×16]` 记录表（按 `hash&31` 分桶，tag 最后写）：
+  `refw,refh,cx,cy,ori,fw,fh,ok`。表不随 8 槽环轮转被挤掉（框消失事故的根因，见下）。
+- tick：`g_cur_kind` 为 JPG/RAW 时直接查表（格式+文件名匹配）命中就画、无焦点记录就隐藏、没记录就隐藏等读盘
+  （不拿别的格式/别的照片的遗留框顶替）；`g_cur_kind==0`（还没见过 open）回退老的「最新已提交槽」逻辑。
 
 ### 绘制
 
@@ -89,9 +101,9 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址），换次开机必错位。模块版改为：
 
 - **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode -Xclang -target-feature -Xclang -neon`）；
-- 所有库地址集中在 `g_tbl[43]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
+- 所有库地址集中在 `g_tbl[45]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
   初值 = 构建会话（`offsets/maps_live35.txt`）运行时地址；
-  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（43 条，4 个库）。
+  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（45 条，4 个库）。
   core 加载时按本次开机实际基址重算（`bias = 实际基址 − ref_lo`）。
 - 代码侧所有库调用/读数据都经 `g_tbl[i]`（汇编入口 `fx_hook0_entry/fx_hook1_entry` 也是 PC 相对 `adr` + 经 `fx_ptr(i)` 取表项）；
 - 自身状态（`g_scr`、`g_ticker`、`g_vt`、`g_cw`、各种 counter）在模块 **bss**（core 分配并清零）。
@@ -99,7 +111,7 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
 - `off()` = `fx_mod_off`：置 `g_stop=1` → tick 里隐藏浮层。
 
 `.mod` 头：name=`回放焦点显示`，flags=`0xC`，fixup=`4`，跳板模板 `dff800f0`（`ldr.w pc,[pc,#4]`），
-两处 hook 目标均 4 对齐。
+三处 hook 目标均 4 对齐。
 
 ---
 
@@ -128,7 +140,20 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
 - **bss 起点必须 == payload 长度**：链接脚本 `.data` 末尾 `ALIGN(8)`、`__bss_start` 紧贴；不用 `--on-stub` 追加字节。
 - **`maps` 快照里 ref_lo 用实测为基址（0x6432000 等）**：与同显不同（同显用 ELF link 基址），
   两种口径都成立——core 按库名找运行时基址算 bias，只要 RLC1 声明区间与表内值同口径即可。
-  本次 B 类改写是"恒等改写"（link 值 == 原值），`--dry` 可复核 43/43 全部回算 ✓。
+  本次 B 类改写是"恒等改写"（link 值 == 原值），`--dry` 可复核 45/45 全部回算 ✓。
+- **切格式错位的真凶（B36 序列，2026-12-20）**：切 RAW↔JPG 命中缓存时相机**不调 `Fsys_Read`**（只调 `Fsys_Open`
+  带路径），旧逻辑继续用「最新解析槽」画框 → 屏幕是 JPG 却画着 ARW 的对焦点。试探过 `ACT_RecordFormatPlay::WidgetUpdateSync`
+  （只在参数栏刷新时调，否）、viewUnified2/libObj/libInfraMediaCommon 数据区 diff（无格式字，否）。
+  照上游 ZVE10-Plugin 的 fopen 后缀分类，加 hook `Fsys_Open` 入口做路径分类 → 按「格式 + 文件名 stem 哈希」选记录。
+- **框莫名消失（第三十五轮）**：8 槽环（sig mod 8）会被后续解析挤掉，切回相机缓存的旧照片时不重读盘 → 找不到槽 →
+  误判「没读到」隐藏。改为模块自带 32 桶记录表 `g_media`（probe 提交时写，不随环淘汰）。
+- **非对齐 `ldr.w`（B34）**：clang 会把 4 个 `volatile u8` 读合并成 32 位 `ldr.w`，EXIF 缓冲是任意偏移 →
+  真机对齐陷阱崩（emu 不挑对齐查不出）。读外部缓冲一律 `volatile const u8 *q` 逐字节拼。
+- **菜单页也露绿框（第三十七轮）**：回放里按 MENU 时 `getCurrentViewPbBase()` 仍 0x10、`isPlaybackOpen()` 仍 1；
+  加 `getMenuExistenceStatus()`（同一状态字 bit1）门控。
+- **构建脚本假常量池槽（B37）**：`const_pool_slots()` 若按函数体线性反汇编，扫进函数末尾字面量池后会错位译出假的
+  `ldr [pc]` → 假 `--data` 槽可能落在真 32 位指令中间 → mt2mod 报「整段 code 可干净反汇编」失败。
+  已改为控制流遍历（同 `neon_audit`），不再踩池。
 
 （RAM 注入阶段的完整台账在会话项目 `A7C_PB_FOCUS_BUGS.md` 第一至十八轮；摘录见 `docs/踩坑摘录.md`。）
 
@@ -142,7 +167,7 @@ a7c-playback-focus/
 ├─ DELIVERY.md                  交付总览：产物/校验/上机步骤/回滚
 ├─ src/
 │  ├─ pb_focus_mod.c            模块主体：C 版 probe 解析器 + fx_tick 画框 + fx_attach/on/off（PIC）
-│  ├─ pb_hooks.S                两个钩子入口 + fx_sys3（svc 助手，Thumb 下替代内联 r7）
+│  ├─ pb_hooks.S                三个钩子入口（Read/Open/postMousePress）+ fx_sys3（svc 助手，Thumb 下替代内联 r7）
 │  ├─ pb_tbl.h                  g_tbl 下标表（C/汇编共用）
 │  └─ pb_focus.ld               平铺链接脚本（链接基址 0；.data 尾对齐；bss 紧跟）
 ├─ tools/
@@ -178,6 +203,6 @@ zig cc -O1 -w -o build\host_probe_test.exe tools\host_probe_test.c
 
 ## 七、已知限制
 
-- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 43 项 + 两个 hook）。
+- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 45 项 + 三个 hook）。
 - 依赖 mlv2 core 的 SMOD v2 支持（含 `AUTO_ON`、`RLC1`、bss）。
-- 模块形态尚未上机验收；若上机异常，回滚方式见 `DELIVERY.md`（删掉 SD 上的 `.mod` 重启即可）。
+- 已真机验收（SD 模块形态）；若其它机身异常，回滚方式见 `DELIVERY.md`（删掉 SD 上的 `.mod` 重启即可）。

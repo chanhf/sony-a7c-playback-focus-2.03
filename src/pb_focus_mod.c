@@ -92,6 +92,8 @@ static volatile u32 g_tbl[T_N] = {
     [T_VIEW_PAT]        = PB_VU2 + 0x055d985u,
     [T_FSREAD12]        = PB_FSYS + 0x19094u + 1u,      /* Fsys_Read+12（Thumb 位） */
     [T_DL_ROLL]         = PB_DLROLL,
+    [T_FSOPEN12]        = PB_FSYS + 0x1e588u + 1u,       /* Fsys_Open + 12（hook2 = Fsys_Open 入口） */
+    [T_GET_MENU]        = PB_VU2 + 0x04a4025u,           /* getMenuExistenceStatus：读状态字 bit1（菜单/弹窗打开时=1） */
 };
 
 /* 汇编钩子入口（pb_hooks.S）通过它取表项（PC 相对调用，不经过 GOT） */
@@ -185,11 +187,20 @@ s32 __aeabi_idiv(s32 n, s32 d)
     return ((n ^ d) < 0) ? -(s32)q : (s32)q;
 }
 
-/* ---------- logging（/setting/zvc/fx.log，模块版保留：排查用） ---------- */
+/* ---------- logging（/setting/zvc/fx.log，模块版保留：排查用） ----------
+   g_log_on：只有当 /setting/zvc/fx_dbg 这个标记文件存在时才写日志（fx_attach/fx_mod_on 时检查一次）。
+   默认关闭 → 量产/正常使用零日志零 fsync，不拖慢取景、翻页和横竖重画。 */
 #define LOG_PATH "/setting/zvc/fx.log"
-static u32 g_loglines;
+#define LOG_FLAG "/setting/zvc/fx_dbg"
+static u32 g_loglines, g_log_on;
+static void log_probe_flag(void)
+{
+    long fd = sys3(5, (u32)(uptr)LOG_FLAG, 0, 0);   /* O_RDONLY 探测 */
+    if (fd >= 0) { g_log_on = 1; sys3(6, (u32)fd, 0, 0); }
+}
 static void log_raw(const char *s)
 {
+    if (!g_log_on) return;
     u32 n = 0; while (s[n]) n++;
     long fd = sys3(5, (u32)(uptr)LOG_PATH, 0x441u, 0644u);
     if (fd >= 0) {
@@ -200,7 +211,8 @@ static void log_raw(const char *s)
 }
 static void log_tag_n(const char *tag, u32 v)
 {
-    if (g_loglines >= 400) return;
+    if (!g_log_on) return;
+    if (g_loglines >= 4000) return;
     g_loglines++;
     char b[48]; int i = 0;
     while (tag[i] && i < 30) { b[i] = tag[i]; i++; }
@@ -214,6 +226,7 @@ static void log_tag_n(const char *tag, u32 v)
 }
 static void log_num_free(const char *tag, u32 v)
 {
+    if (!g_log_on) return;
     char b[48]; int i = 0;
     while (tag[i] && i < 30) { b[i] = tag[i]; i++; }
     char t[12]; int k = 0;
@@ -226,7 +239,8 @@ static void log_num_free(const char *tag, u32 v)
 }
 static void log_hex_n(const char *tag, u32 v)
 {
-    if (g_loglines >= 400) return;
+    if (!g_log_on) return;
+    if (g_loglines >= 4000) return;
     g_loglines++;
     char b[40]; int i = 0;
     while (tag[i] && i < 24) { b[i] = tag[i]; i++; }
@@ -300,6 +314,18 @@ static volatile u32 g_attached, g_running, g_cv_done, g_stop, g_force;
 static volatile u32 g_ticks, g_tid, g_tlayer;
 void fx_attach(void);
 
+/* ---------- 第34轮：按 Fsys_Open 路径识别「屏幕当前显示的格式」（照上游 ZVE10-Plugin 的路径后缀分类） ----------
+   g_cur_kind: 0=未知(未见 open，回退旧逻辑) 1=JPG 2=RAW(ARW) 3=其它(视频等，隐藏)
+   g_name[k]: 该格式最近一次 Fsys_Open 的文件名 stem 哈希（判断缓存记录是不是同一张照片）
+   g_sig_hash[slot]: probe 提交某信号时对应的 stem 哈希（写入在 slot[15]=sig 之前） */
+static volatile u32 g_cur_kind, g_open_gen;
+static volatile u32 g_name[3];
+static volatile u32 g_sig_hash[8];
+/* 第35轮：8 槽环会被后续解析挤掉（切回的旧缓存照片不再重读盘 → 找不到槽 → 框消失）。
+   改成模块自带的照片记录表：32 桶 × 16 word，按「格式 + 文件名 stem 哈希」索引，probe 提交时写入、不随环淘汰。
+   e[0]=tag(hash，最后写) e[1]=kind e[2..8]=refw,refh,cx,cy,ori,fw,fh e[9]=ok(1 有焦点 / 2 无焦点) */
+static volatile u32 g_media[32 * 16];
+
 /* 偏移合法性：off+need 不越界（避开指针加法溢出） */
 static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
 {
@@ -311,7 +337,7 @@ static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
 
 /* ---------- C 版 probe（照 probe36 汇编逐条等价：只认小端 II；失败保留 stage） ---------- */
 __attribute__((visibility("hidden"), noinline))
-void probe_after_read(const u8 *buf, u32 len)
+void probe_after_read(const u8 *buf, u32 len, u32 fd)
 {
     if (!buf) return;
     if (scr_get(S_CNT) == 0u) log_raw("R1\n");   /* 诊断：hook0 第一次进 probe */
@@ -332,16 +358,25 @@ void probe_after_read(const u8 *buf, u32 len)
     if (buf[0] == 0xff && buf[1] == 0xd8) type = 1;
     else if (buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2a && buf[3] == 0) type = 2;
     else if (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0 && buf[3] == 0x2a) type = 3;
-    else return;
+    else {
+        /* 诊断（第30轮）：非照片头的 Fsys_Read 以前静默丢弃，切格式后如果走了别的读取路径就看不见。
+           大块未识别读先记下来：len / fd / 头 8 字节。 */
+        if (len >= 1024u) {
+            log_num_free("RX ", len);
+            log_num_free("  fd ", fd);
+            log_hex_n("  w0 ", scr_rd32(buf));
+            log_hex_n("  w1 ", scr_rd32(buf + 4));
+        }
+        return;
+    }
 
-    scr_set(S_SIGCNT, scr_get(S_SIGCNT) + 1);
-    u32 sig = scr_get(S_SIGCNT);
+    u32 sig = scr_get(S_SIGCNT) + 1u;   /* 候选信号号：解析确认后才提交（辅助预览缓冲不提交，不占号） */
     log_num_free("PR ", sig);
+    log_num_free("PFD ", fd);
     log_hex_n("PBUF ", (u32)(uptr)buf);
     log_num_free("PLEN ", len);
     volatile u32 *slot = (volatile u32 *)(g_scr + HIST_OFF + (((sig - 1u) & 7u) << 6));
     for (int k = 0; k < 16; k++) slot[k] = 0;
-    slot[15] = sig;
     slot[0] = type;
     slot[14] = scr_rd32(buf);
     scr_set(S_LEN, len);
@@ -350,7 +385,7 @@ void probe_after_read(const u8 *buf, u32 len)
     scr_set(S_W0, scr_rd32(buf));
     scr_set(S_W1, scr_rd32(buf + 4));
     {
-        u32 rv = (scr_get(S_SIGCNT) - 1u) & 7u;
+        u32 rv = (sig - 1u) & 7u;
         *(volatile u32 *)(g_scr + RVAL_OFF + (rv << 2)) = 0;
     }
     scr_set(S_REFW, 0); scr_set(S_REFH, 0); scr_set(S_CX, 0); scr_set(S_CY, 0);
@@ -492,15 +527,48 @@ void probe_after_read(const u8 *buf, u32 len)
         scr_set(S_CX, cx); scr_set(S_CY, cy);
         scr_set(S_FW, scr_get(V_FW)); scr_set(S_FH, scr_get(V_FH));
         scr_set(S_ORIENT, scr_get(V_ORIENT));
-        slot[1] = 1; slot[2] = 6;
+        /* 字段全部填完再提交：先 slot[15]=sig 再 ok=1 最后 SIGCNT=sig（tick 只认已提交的槽） */
+        slot[2] = 6;
         slot[3] = rw; slot[4] = rh; slot[5] = cx; slot[6] = cy;
         slot[7] = scr_get(S_ORIENT); slot[8] = scr_get(S_FW); slot[9] = scr_get(S_FH);
         slot[10] = scr_get(S_TIFFOFF); slot[11] = scr_get(S_MNOFF);
         slot[12] = scr_get(S_IFD0); slot[13] = scr_get(S_EXIF);
+        g_sig_hash[(sig - 1u) & 7u] = g_name[type == 1u ? 1u : 2u];
+        {
+            u32 mk = (type == 1u) ? 1u : 2u;
+            u32 mh = g_name[mk];
+            volatile u32 *me = (volatile u32 *)(g_media + ((mh & 31u) << 4));
+            me[2] = rw; me[3] = rh; me[4] = cx; me[5] = cy;
+            me[6] = scr_get(S_ORIENT); me[7] = scr_get(S_FW); me[8] = scr_get(S_FH);
+            me[1] = mk; me[9] = 1u;
+            me[0] = mh;
+        }
+        slot[1] = 1;
+        slot[15] = sig;
+        scr_set(S_SIGCNT, sig);
         log_tag_n("POK ", sig);
+        log_num_free("tkp ", g_ticks);
         return;
     }
 pfail:
+    if (slot[2] <= 4u && scr_get(S_N0) <= 6u) {
+        /* 没有 MakerNote 的小 EXIF（IFD0 仅 4 项）＝ 相机的缩放预览等辅助缓冲，不是一张照片的焦点来源：
+           不提交信号（不占号、槽留空），tick 完全看不到它，不会拿它顶掉真正的照片数据。 */
+        slot[15] = 0;
+        log_tag_n("AUX ", slot[2]);
+        return;
+    }
+    /* 像照片但读不到焦点（MakerNote 在却无 0x2027 / 有完整 EXIF 无 MakerNote）→ 提交成「无焦点」信号，界面隐藏 */
+    g_sig_hash[(sig - 1u) & 7u] = g_name[type == 1u ? 1u : 2u];
+    {
+        u32 mk = (type == 1u) ? 1u : 2u;
+        u32 mh = g_name[mk];
+        volatile u32 *me = (volatile u32 *)(g_media + ((mh & 31u) << 4));
+        me[1] = mk; me[9] = 2u; me[0] = mh;
+    }
+    slot[1] = 2;
+    slot[15] = sig;
+    scr_set(S_SIGCNT, sig);
     log_tag_n("PF ", slot[2]);
     slot[10] = scr_get(S_TIFFOFF);
     slot[11] = scr_get(S_MNOFF);
@@ -523,12 +591,28 @@ static volatile u32 g_dbg3[16];
 static u32 g_ore_t, g_ore_cnt;
 static u32 g_v9_init, g_fbw, g_fbh, g_prt, g_vp, g_loe, g_chg, g_inh;
 static u32 g_pv_init, g_pv_b, g_pv_m;
-static u32 g_rot, g_rot_drawn, g_tr_vsig, g_tr_vsl;
+static u32 g_rot, g_rot_drawn, g_tr_vsig, g_tr_vsl, g_menu;
 static void *g_sys;
 static u32 g_gfx, g_bmp, g_rid, g_pitch, g_rowpx;
 static u8 *g_bits;
 
 static volatile u32 *scr32(void) { return (volatile u32 *)g_scr; }
+
+/* 层/画布名带一个每次都不一样的后缀（取本 boot 的读计数）：同一进程里热覆写重新 attach 时
+   旧层还活着，同名 createLayer 会直接崩（B21/B26，这次 dh468 热覆写后的 i→无tl 就是它） */
+static char g_nm[32];
+static const char *mk_name(const char *pre, u32 v)
+{
+    int i = 0;
+    while (pre[i] && i < 20) { g_nm[i] = pre[i]; i++; }
+    g_nm[i++] = '_';
+    char t[12]; int k = 0;
+    if (!v) t[k++] = '0';
+    while (v && k < 11) { u32 q = v / 10u; t[k++] = (char)('0' + (v - q * 10u)); v = q; }
+    while (k > 0) g_nm[i++] = t[--k];
+    g_nm[i] = 0;
+    return g_nm;
+}
 
 /* ---------- 映射（与 RAM 版 map_focus 相同） ---------- */
 static int map_focus(u32 refw, u32 refh, u32 cx, u32 cy, u32 ori, u32 fw, u32 fh, int rot,
@@ -618,9 +702,7 @@ static int canvas_clear(void)
 {
     if (!g_bmp || !g_pitch) return -1;
     void *bits = 0;
-    log_raw("c0\n");
     int rc = ((fn_grm_lock)(uptr)g_tbl[T_GRM_LOCK])((void *)(uptr)g_bmp, -1, &bits);
-    log_tag_n("c1 ", (u32)rc);
     if (rc != 0 || !bits) {
         log_tag_n("ERR lk ", (u32)rc);
         return -2;
@@ -628,9 +710,7 @@ static int canvas_clear(void)
     g_bits = (u8 *)bits;
     g_dbg[23] = (u32)(uptr)bits;
     pb_memset(bits, 0, g_pitch * CW_H);
-    log_raw("c2\n");
     ((fn_grm_unlock)(uptr)g_tbl[T_GRM_UNLOCK])((void *)(uptr)g_bmp);
-    log_raw("c3\n");
     return 0;
 }
 
@@ -660,7 +740,6 @@ static void span_fill(int x, int y, int w, u16 c)
 static void draw_box(int x, int y, int bw, int bh)
 {
     const int T = 2;
-    log_raw("b0\n");
     for (int r = 0; r < T; r++) {
         span_fill(x, y + r, bw, COL_FRAME);
         span_fill(x, y + bh - 1 - r, bw, COL_FRAME);
@@ -671,22 +750,20 @@ static void draw_box(int x, int y, int bw, int bh)
         put_px(x + bw - 2, y + r, COL_FRAME);
         put_px(x + bw - 1, y + r, COL_FRAME);
     }
-    log_raw("b1\n");
+}
+
+static void fill_rect(int x, int y, int w, int h, u16 c)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)c;   /* 标定块已退场（用户确认标定验证无用） */
 }
 
 static void overlay_show(void)
 {
-    log_raw("o0\n");
     ((fn_set_size)(uptr)g_tbl[T_CI_SET_SIZE])(g_cw, (float)CW_W, (float)CW_H);
-    log_raw("o1\n");
     ((fn_bool)(uptr)g_tbl[T_LAYER_ACTIVE])((void *)(uptr)g_layer, 1);
-    log_raw("o2\n");
     ((fn_void)(uptr)g_tbl[T_MOVE_LAST])((void *)(uptr)g_layer);
-    log_raw("o3\n");
     ((fn_void)(uptr)g_tbl[T_WIDGET_MOVE_LAST])(g_cw);
-    log_raw("o4\n");
     ((fn_void)(uptr)g_tbl[T_SPRITE_INV])(g_cw + 0x164);
-    log_raw("o5\n");
 }
 static void overlay_hide(void)
 {
@@ -698,11 +775,8 @@ static void overlay_hide(void)
 static void canvas_commit(void)
 {
     u8 *sprite = g_cw + 0x164;
-    log_raw("k0\n");
     ((fn_sprite_setimg)(uptr)g_tbl[T_SPRITE_SETIMG])(sprite, g_rid, 0x80u);
-    log_raw("k1\n");
     ((fn_void)(uptr)g_tbl[T_SPRITE_INV])(sprite);
-    log_raw("k2\n");
 }
 
 static int canvas_create(void)
@@ -712,7 +786,7 @@ static int canvas_create(void)
     log_raw("cv0\n");
     if (!g_sys) return -1;
     ((fn_bool)(uptr)g_tbl[T_SET_PASSIVE])(g_cw, 1);
-    g_cl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])("FX_PB_FOCUS_C15");
+    g_cl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_C15", scr_get(S_CNT) + 1u));
     void *ly = ((fn_create_layer)(uptr)g_tbl[T_CREATE_LAYER])(g_sys, (const u32 *)&g_cl_id);
     if (!ly) { log_raw("ERR cvlayer\n"); return -2; }
     g_layer = (u32)(uptr)ly;
@@ -773,6 +847,112 @@ static int canvas_create(void)
     return 0;
 }
 
+/* 用一组焦点数据在当前 g_rot 下画框；成功返回 1 */
+static int draw_focus(u32 tag_sig, u32 refw, u32 refh, u32 cx, u32 cy, u32 ori, u32 fw, u32 fh)
+{
+    int x, y, bw, bh;
+    if (!map_focus(refw, refh, cx, cy, ori, fw, fh, (int)g_rot, &x, &y, &bw, &bh)) {
+        log_tag_n("D1 mapfail ", tag_sig);
+        return 0;
+    }
+    if (!g_shown) {
+        overlay_show();
+        g_shown = 1;
+        g_vis = 1;
+    }
+    if (canvas_clear() == 0) {
+        draw_box(x, y, bw, bh);
+        canvas_commit();
+    }
+    g_rot_drawn = g_rot;
+    g_dbg[3] = 1;
+    g_dbg[5] = (u32)x; g_dbg[6] = (u32)y; g_dbg[7] = (u32)bw; g_dbg[8] = (u32)bh;
+    g_dbg[9] = cx; g_dbg[10] = cy; g_dbg[11] = refw; g_dbg[12] = refh; g_dbg[13] = ori;
+    g_dbg[19] = g_cv_ok; g_dbg[20] = g_rid; g_dbg[21] = g_pitch; g_dbg[22] = g_rowpx;
+    log_tag_n("SHOW sig ", tag_sig);
+    log_num_free("tks ", g_ticks);
+    log_tag_n("  x ", (u32)x);
+    log_tag_n("  y ", (u32)y);
+    log_tag_n("  w ", (u32)bw);
+    log_tag_n("  h ", (u32)bh);
+    return 1;
+}
+
+/* ---------- hook2：libInfraFsys Fsys_Open 入口（路径分类，照上游 ZVE10-Plugin fopen 后缀分类） ----------
+   切格式时相机不调 Fsys_Read（缓存命中）但一定调 Fsys_Open 并带路径 A:\DCIM\...\DSCxxxxx.JPG/.ARW：
+   只观测记次数（g_dbg[29]）+ 前 120 次路径（OP <n> <path>），分类结果写 g_cur_kind/g_name（见上）。 */
+static volatile u32 g_open_cnt;
+static char fx_lc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static int fx_ext_is(const char *e, const char *s)
+{
+    int i = 0;
+    while (s[i]) { if (fx_lc(e[i]) != s[i]) return 0; i++; }
+    return e[i] == 0;
+}
+/* A:\DCIM\<dir>\DSCxxxxx.JPG/.ARW → 1=JPG 2=RAW 3=其它(隐藏)；非 DCIM 或 THMBNL 缩略图 → 0 忽略。hash_out=文件名 stem 哈希(FNV-1a, 小写) */
+static u32 fx_classify_open(const char *p, u32 *hash_out)
+{
+    int n = 0, last_dot = -1, last_sep = -1, has_dcim = 0, has_thm = 0;
+    if (!p) return 0;
+    while (p[n] && n < 240) n++;
+    for (int i = 0; i < n; i++) {
+        char c = fx_lc(p[i]);
+        if (c == '\\' || c == '/') last_sep = i;
+        else if (c == '.' && i > last_sep) last_dot = i;
+    }
+    for (int i = 0; i + 4 <= n; i++)
+        if (fx_lc(p[i]) == 'd' && fx_lc(p[i + 1]) == 'c' && fx_lc(p[i + 2]) == 'i' && fx_lc(p[i + 3]) == 'm') has_dcim = 1;
+    for (int i = 0; i + 6 <= n; i++)
+        if (fx_lc(p[i]) == 't' && fx_lc(p[i + 1]) == 'h' && fx_lc(p[i + 2]) == 'm' && fx_lc(p[i + 3]) == 'b' &&
+            fx_lc(p[i + 4]) == 'n' && fx_lc(p[i + 5]) == 'l') has_thm = 1;
+    if (!has_dcim || has_thm) return 0;
+    if (last_dot <= last_sep || last_dot < 0) return 3;
+    {
+        u32 h = 2166136261u;
+        for (int i = last_sep + 1; i < last_dot; i++) { h ^= (u32)(u8)fx_lc(p[i]); h *= 16777619u; }
+        if (hash_out) *hash_out = h;
+    }
+    {
+        const char *e = p + last_dot + 1;
+        if (fx_ext_is(e, "jpg") || fx_ext_is(e, "jpeg") || fx_ext_is(e, "jpe")) return 1;
+        if (fx_ext_is(e, "arw")) return 2;
+        return 3;
+    }
+}
+__attribute__((visibility("hidden"), noinline))
+void fx_open_hit(const char *path)
+{
+    g_open_cnt++;
+    g_dbg[29] = g_open_cnt;
+    if (!g_log_on && g_open_cnt <= 4u) log_probe_flag();
+    if (g_log_on && g_open_cnt <= 120u) {
+        char b[104]; int i = 0;
+        b[i++] = 'O'; b[i++] = 'P'; b[i++] = ' ';
+        char t[12]; int k = 0; u32 v = g_open_cnt;
+        while (v && k < 11) { u32 q = __aeabi_uidiv(v, 10); t[k++] = (char)('0' + (v - q * 10)); v = q; }
+        while (k > 0) b[i++] = t[--k];
+        b[i++] = ' ';
+        if (path) {
+            int n = 0;
+            while (path[n] && n < 60 && i < 98) { b[i++] = path[n++]; }
+        }
+        b[i++] = '\n'; b[i] = 0;
+        log_raw(b);
+    }
+    {
+        u32 hh = 0;
+        u32 kd = fx_classify_open(path, &hh);
+        if (kd) {
+            if (kd == 1u || kd == 2u) g_name[kd] = hh;
+            g_cur_kind = kd;
+            g_open_gen++;
+            g_dbg[30] = kd;
+            g_dbg[31] = g_open_gen;
+            if (g_log_on && g_open_gen <= 200u) { log_tag_n("KIND ", kd); log_hex_n("  hash ", hh); }
+        }
+    }
+}
+
 /* ---------- ticker onAnimate ---------- */
 __attribute__((visibility("hidden")))
 void fx_tick(void *self)
@@ -818,6 +998,19 @@ void fx_tick(void *self)
         if (pvb != 0x10u && !FORCE_SHOW && !g_force) {
             if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE pv\n"); }
             g_vis = 0;
+            g_last_sig = 0;
+            g_dbg[3] = 0;
+            return;
+        }
+    }
+    {
+        /* 第37轮：回放里按 MENU 打开菜单时 PbBase 仍是 0x10 → 得看状态字 bit1（getMenuExistenceStatus）。
+           菜单/弹窗挂着时隐藏绿框，关掉后自然重画。 */
+        u32 mn = (u32)((fn_ret_int)(uptr)g_tbl[T_GET_MENU])();
+        g_dbg[15] = mn;
+        if (mn != g_menu) { g_menu = mn; log_num_free("MNUE ", mn); }
+        if (mn && !FORCE_SHOW && !g_force) {
+            if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE menu\n"); }
             g_last_sig = 0;
             g_dbg[3] = 0;
             return;
@@ -923,6 +1116,45 @@ void fx_tick(void *self)
 
     volatile u32 *sc = scr32();
     u32 sig = sc[6];  /* g_scr+0x18 sigcnt */
+    {
+        /* 第34/35轮：已知屏幕当前格式（Fsys_Open 路径分类）→ 用模块自带记录表 g_media 按「格式+文件名 stem」
+           直接取该照片的焦点记录画框；没有记录就隐藏等读盘（不拿别的格式/别的照片的遗留框顶替）。
+           不再依赖 8 槽环（环会被后续解析挤掉导致旧缓存照片切回来时框消失）。 */
+        u32 ck = g_cur_kind;
+        if (ck != 0u && !FORCE_SHOW && !g_force) {
+            if (ck == 3u) {
+                g_dbg2[12] = 0;
+                if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE other\n"); g_dbg[3] = 0; }
+                g_last_sig = 0;
+                return;
+            }
+            u32 h = g_name[ck];
+            volatile u32 *me = (volatile u32 *)(g_media + ((h & 31u) << 4));
+            if (me[0] == h && me[1] == ck) {
+                g_dbg2[12] = me[9];
+                if (me[9] != 1u) {
+                    if (g_shown) { overlay_hide(); g_shown = 0; log_raw("NOF k\n"); g_dbg[3] = 0; }
+                    g_last_sig = 0;
+                    return;
+                }
+                u32 tok = (h ^ (ck << 28)) | 1u;
+                g_dbg[4] = tok;
+                if (tok != g_tr_vsig) { g_tr_vsig = tok; log_hex_n("VSIG ", tok); }
+                if (tok == g_last_sig && g_shown && g_rot == g_rot_drawn) return;
+                if (!draw_focus(tok, me[2], me[3], me[4], me[5], me[6], me[7], me[8])) {
+                    g_last_sig = tok;
+                    if (g_shown) { overlay_hide(); g_shown = 0; }
+                    return;
+                }
+                g_last_sig = tok;
+                return;
+            }
+            g_dbg2[12] = 0;
+            if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE k\n"); }
+            g_last_sig = 0; g_dbg[3] = 0;
+            return;
+        }
+    }
     g_dbg[4] = sig;
     if (sig != g_tr_vsig) { g_tr_vsig = sig; log_tag_n("VSIG ", sig); }
     if (!sig) return;
@@ -933,7 +1165,10 @@ void fx_tick(void *self)
         return;
     }
     u32 ok = sl[1], stage = sl[2];
-    if (!ok || stage != 6) {
+    if (ok == 0u) return;   /* 防御：已提交的槽 ok 不会是 0（probe 先写槽最后才提交 SIGCNT） */
+    if (ok != 1u || stage != 6u) {
+        /* 最新一次照片读取解析完但没有焦点（ok==2）：直接隐藏，不留任何旧框。
+           （无 MakerNote 的缩放预览等辅助缓冲在 probe 里就被挡掉了，不会占信号号，也不会走到这里） */
         if (g_last_sig != sig) {
             g_last_sig = sig;
             if (g_shown) { overlay_hide(); g_shown = 0; }
@@ -944,39 +1179,12 @@ void fx_tick(void *self)
     }
     if (sig == g_last_sig && g_shown && g_rot == g_rot_drawn) return;
 
-    log_tag_n("D0 sig ", sig);
-    int x, y, bw, bh;
-    if (!map_focus(sl[3], sl[4], sl[5], sl[6], sl[7], sl[8], sl[9], (int)g_rot, &x, &y, &bw, &bh)) {
+    if (!draw_focus(sig, sl[3], sl[4], sl[5], sl[6], sl[7], sl[8], sl[9])) {
         g_last_sig = sig;
-        log_raw("D1 mapfail\n");
         if (g_shown) { overlay_hide(); g_shown = 0; }
         return;
     }
-    log_raw("D2\n");
-
-    if (!g_shown) {
-        overlay_show();
-        g_shown = 1;
-        g_vis = 1;
-    }
-    log_raw("D3\n");
-    if (canvas_clear() == 0) {
-        draw_box(x, y, bw, bh);
-        canvas_commit();
-    }
-    log_raw("D4\n");
-
     g_last_sig = sig;
-    g_rot_drawn = g_rot;
-    g_dbg[3] = 1;
-    g_dbg[5] = (u32)x; g_dbg[6] = (u32)y; g_dbg[7] = (u32)bw; g_dbg[8] = (u32)bh;
-    g_dbg[9] = sl[5]; g_dbg[10] = sl[6]; g_dbg[11] = sl[3]; g_dbg[12] = sl[4]; g_dbg[13] = sl[7];
-    g_dbg[19] = g_cv_ok; g_dbg[20] = g_rid; g_dbg[21] = g_pitch; g_dbg[22] = g_rowpx;
-    log_tag_n("SHOW sig ", sig);
-    log_tag_n("  x ", (u32)x);
-    log_tag_n("  y ", (u32)y);
-    log_tag_n("  w ", (u32)bw);
-    log_tag_n("  h ", (u32)bh);
 }
 
 /* ---------- 引导入口（hook1 的汇编入口 fx_hook1_entry 调过来） ---------- */
@@ -984,6 +1192,7 @@ __attribute__((visibility("hidden")))
 void fx_attach(void)
 {
     if (g_attached) return;
+    log_probe_flag();          /* /setting/zvc/fx_dbg 存在才开日志；默认静默（零 fsync 拖累） */
     g_attached = 1;
     void *sys = ((fn_sysinst)(uptr)g_tbl[T_SYSINST])();
     g_sys = sys;
@@ -1009,7 +1218,7 @@ void fx_attach(void)
     *(uptr **)g_ticker = &g_vt[2];
     log_raw("v\n");
 
-    g_tl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])("FX_PB_FOCUS_T15");
+    g_tl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_T15", scr_get(S_CNT) + 1u));
     log_raw("i\n");
     void *tl = ((fn_create_layer)(uptr)g_tbl[T_CREATE_LAYER])(sys, (const u32 *)&g_tl_id);
     log_hex_n("tl ", (u32)(uptr)tl);

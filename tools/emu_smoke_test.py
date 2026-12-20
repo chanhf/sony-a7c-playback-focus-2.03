@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""emu_smoke_test.py — 在 Unicorn 里用桩函数跑通「回放焦点显示」模块全路径（离机回归）
+
+覆盖：
+  hook1 入口（fx_hook1_entry → fx_attach → 原厂 bl 目标桩 → fx_hook1_ret → EPI 桩）
+  fx_tick #1（canvas_create：cv0..cv ok）
+  fx_tick #2（PB/ROT → map_focus → overlay_show → canvas_clear → draw_box → canvas_commit → SHOW 日志）
+  hook0 入口（fx_hook0_entry → fx_tramp → Fsys_Read+12 桩 → fx_post → probe_after_read → 恢复返回）
+  fx_tick #3（新 sig 再次 SHOW）
+
+任何未预期内存访问 / 未定义指令 / 寄存器-栈不还原都会以断言失败暴露。
+"""
+from __future__ import annotations
+
+import struct
+import sys
+from pathlib import Path
+
+from unicorn import (Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_INTR,
+                     UC_PROT_ALL, UcError)
+from unicorn.arm_const import *
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "build" / "pb_focus_mod.bin"
+ELF = ROOT / "build" / "pb_focus_mod.elf"
+
+def _load_syms():
+    from elftools.elf.elffile import ELFFile
+    out = {}
+    with open(ELF, "rb") as f:
+        e = ELFFile(f)
+        for sec in e.iter_sections():
+            if sec.name == ".symtab":
+                for sym in sec.iter_symbols():
+                    if sym.name and sym["st_value"]:
+                        out[sym.name] = sym["st_value"]
+    return out
+SYMS = _load_syms()
+S = lambda n: SYMS[n] & ~1
+SAMPLE = Path(r"D:\chf")
+
+CODE = 0x00100000
+STUB = 0x00201000          # 桩区（0x200000..0x204000 映射，给 vtable 回读留足低地址）
+EXIT = 0x00200F00          # 哨兵（even；写 PC 时 |1）
+DAT = 0x00300000
+HEAP = 0x00400000
+FB = 0x00500000
+BUF = 0x00600000
+STK = 0x00700000
+
+# 表下标/项数从 pb_tbl.h 现读（改表后不用再手改这里）
+import re as _re
+T: dict[str, int] = {}
+for _m in _re.finditer(r"#define\s+T_(\w+)\s+(\d+)", (ROOT / "src" / "pb_tbl.h").read_text(encoding="utf-8")):
+    if _m.group(1) != "N":
+        T[_m.group(1)] = int(_m.group(2))
+N = len(T)
+DATA_IDX = {T["L_ORIENT_EVENT"]: DAT + 0x00, T["L_LOE"]: DAT + 0x100, T["L_CHG_ORI"]: DAT + 0x200,
+            T["L_INH_ORI"]: DAT + 0x240, T["DL_ROLL"]: DAT + 0x300}
+
+# ELF 符号（来自 pb_focus_mod.elf .symtab）
+SYM = dict(g_tbl=0x22d4, g_scr=0x2380, g_running=0x3380, g_ticker=0x3388, g_tid=0x3588,
+           g_ticks=0x3590, g_dbg=0x3594, g_cv_ok=0x3618, g_shown=0x361c, g_cw=0x37b8,
+           g_layer=0x3bb8, g_cv_done=0x3620, g_vt=0x3708, g_attached=0x3704, g_rot=0x36ec,
+           g_bits=0x3bcc, g_pitch=0x3700, g_rowpx=0x3700 + 0x00)
+# 注意：g_rowpx 与 g_pitch 各自符号值
+SYM["g_rowpx"] = 0x3700 - 0x10 + 0x10  # placeholder, fixed below by reading symtab if needed
+
+def sym(name: str, addr: int | None = None):
+    return CODE + addr
+
+
+class Emu:
+    def __init__(self, payload: bytes):
+        self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        for a, sz in [(CODE, 0x6000), (0x200000, 0x4000), (DAT, 0x1000), (HEAP, 0x20000),
+                      (FB, 0x100000), (BUF, 0x10000), (STK, 0x20000)]:
+            self.uc.mem_map(a, sz, UC_PROT_ALL)
+        self.uc.mem_write(CODE, payload)
+        self.logs: list[str] = []
+        self.hits: list[str] = []
+        self.stubcalls: list[int] = []
+        self.genid = 0x1000
+        self.ids = []
+        self.stub_map = {}
+        for i in range(N):
+            if i in DATA_IDX:
+                continue
+            a = STUB + i * 8
+            self.stub_map[a] = i
+            self.uc.mem_write(a, b"\x70\x47")  # bx lr
+        # ONANIMATE 槽位写真实函数指针值（供 widget ctor 桩算 vtable 基址对齐）
+        _a = STUB + T["ONANIMATE"] * 8
+        _v = _a + 1   # 与原厂一致：vtable 指针为奇数（Thumb 位），orig[32] 是奇地址非对齐 LDR
+        self.uc.mem_write(_a, struct.pack("<I", (_v << 8) & 0xffffffff))
+        # g_tbl 重定位
+        tbl = b"".join(struct.pack("<I", DATA_IDX[i] if i in DATA_IDX else STUB + i * 8 + 1) for i in range(N))
+        self.uc.mem_write(CODE + S("g_tbl"), tbl)
+        # 数据
+        self.uc.mem_write(DAT + 0x00, struct.pack("<I", 1))
+        self.uc.mem_write(DAT + 0x300, struct.pack("<d", 60.0))  # roll=60° → ROT 1
+        self.uc.hook_add(UC_HOOK_CODE, self.on_code)
+        self.uc.hook_add(UC_HOOK_INTR, self.on_intr)
+        self.stop_reason = None
+
+    # ---------- 桩调度 ----------
+    def on_code(self, uc, address, size, _):
+        if address == EXIT:
+            self.stop_reason = "exit"
+            uc.emu_stop()
+            return
+        idx = self.stub_map.get(address)
+        if idx is None:
+            return
+        self.stubcalls.append(idx)
+        lr = uc.reg_read(UC_ARM_REG_LR)
+        ret = lr & ~1
+        r0 = uc.reg_read(UC_ARM_REG_R0); r1 = uc.reg_read(UC_ARM_REG_R1)
+        r2 = uc.reg_read(UC_ARM_REG_R2); r7 = uc.reg_read(UC_ARM_REG_R7)
+        sp = uc.reg_read(UC_ARM_REG_SP)
+        n = (lambda v: uc.reg_write(UC_ARM_REG_R0, v & 0xffffffff))
+        if idx == T["WIDGET_CTOR"]:
+            onanim = STUB + T["ONANIMATE"] * 8 + 1
+            uc.mem_write(r0, struct.pack("<I", onanim - 0x80))
+        elif idx in (T["LAYER_ACTIVE"], T["LAYER_CLEAR"], T["SET_ANIMATE"], T["SET_PASSIVE"],
+                     T["RM_CREATEIMG"], T["SPRITE_INV"], T["MOVE_LAST"], T["WIDGET_MOVE_LAST"],
+                     T["SPRITE_SETIMG"], T["SET_LAYER"], T["SET_POS"], T["SET_SIZE"] if False else T["W_SET_SIZE"],
+                     T["CI_SET_SIZE"], T["CI_CTOR"], T["CIP_CTOR"], T["CIP_ARENA"],
+                     T["GRM_UNLOCK"]):
+            n(1)
+        elif idx == T["GENID"]:
+            self.genid += 1; n(self.genid)
+        elif idx == T["CREATE_LAYER"]:
+            n(HEAP + 0x1000)
+        elif idx == T["SYSINST"]:
+            n(HEAP + 0x0)
+        elif idx == T["IMG_GETDATA"]:
+            n(HEAP + 0x3000)
+        elif idx == T["IMG_GETRESID"]:
+            n(0x01000cf0)
+        elif idx == T["GET_ARENA"]:
+            n(0x80)
+        elif idx == T["GFX_GETINT"]:
+            n(HEAP + 0x4000)
+        elif idx == T["GRM_LOCK"]:
+            uc.mem_write(r2, struct.pack("<I", FB)); n(0)
+        elif idx == T["GRM_ROWPY"]:
+            uc.mem_write(r1, struct.pack("<H", 640)); n(0)
+        elif idx == T["PBOPEN"]:
+            n(1)
+        elif idx == T["GET_PVB"]:
+            n(0x10)
+        elif idx == T["GET_PVM"]:
+            n(3)
+        elif idx == T["GFX_FBW"]:
+            n(640)
+        elif idx == T["GFX_FBH"]:
+            n(480)
+        elif idx in (T["PANEL_ROT"], T["VIEW_PAT"]):
+            n(0)
+        elif idx == T["HOOK1_ORIG"]:
+            self.hits.append("hook1_orig r0=%x r1=%x r2=%x r3=%x r4=%x r7=%x sp=%x lr=%x" %
+                             (r0, r1, r2, uc.reg_read(UC_ARM_REG_R3), uc.reg_read(UC_ARM_REG_R4),
+                              r7, sp, lr))
+            n(r0)
+        elif idx == T["HOOK1_EPI"]:
+            self.hits.append("hook1_epi r7=%x sp=%x" % (r7, sp))
+            uc.reg_write(UC_ARM_REG_PC, EXIT | 1)
+            return
+        elif idx == T["FSREAD12"]:
+            # 模拟 Fsys_Read+12 起：movs r0,#2 ; mov sl,r2 ; ... 由真实库执行，直至 epilogue
+            # add sp,#0x14; pop.w {r4-r11, lr/pc}  → pc=lr(=fx_post|1)
+            self.hits.append("fsread12 r5=%x r6=%x sl_pre=%x r2=%x r1=%x sp=%x lr=%x" %
+                             (uc.reg_read(UC_ARM_REG_R5), uc.reg_read(UC_ARM_REG_R6),
+                              uc.reg_read(UC_ARM_REG_R10), r2, r1, sp, lr))
+            sp2 = sp + 0x14
+            regs = struct.unpack("<9I", bytes(uc.mem_read(sp2, 36)))
+            for reg, v in zip([UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
+                               UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11,
+                               UC_ARM_REG_LR], regs):
+                uc.reg_write(reg, v)
+            uc.reg_write(UC_ARM_REG_SP, sp2 + 36)
+            n(0x77)  # Fsys_Read 返回值
+            uc.reg_write(UC_ARM_REG_PC, regs[8] | 1)
+            return
+        else:
+            n(0)
+        uc.reg_write(UC_ARM_REG_PC, ret | 1)
+
+    def on_intr(self, uc, intno, _):
+        r7 = uc.reg_read(UC_ARM_REG_R7)
+        r0 = uc.reg_read(UC_ARM_REG_R0); r1 = uc.reg_read(UC_ARM_REG_R1); r2 = uc.reg_read(UC_ARM_REG_R2)
+        if r7 == 4:   # write
+            try:
+                s = bytes(uc.mem_read(r1, min(r2, 200))).decode("utf-8", "replace")
+            except UcError:
+                s = "<?>"
+            self.logs.append(s)
+            uc.reg_write(UC_ARM_REG_R0, r2)
+        elif r7 == 5:  # open
+            uc.reg_write(UC_ARM_REG_R0, 9)
+        elif r7 == 6:  # close
+            uc.reg_write(UC_ARM_REG_R0, 0)
+        elif r7 == 224:  # gettid
+            uc.reg_write(UC_ARM_REG_R0, 4242)
+        else:
+            uc.reg_write(UC_ARM_REG_R0, 0)
+
+    # ---------- 驱动 ----------
+    def call(self, addr, regs=None, sp=None):
+        u = self.uc
+        if regs:
+            for k, v in regs.items():
+                u.reg_write(k, v & 0xffffffff)
+        if sp is not None:
+            u.reg_write(UC_ARM_REG_SP, sp)
+        u.reg_write(UC_ARM_REG_LR, EXIT | 1)
+        self.stop_reason = None
+        try:
+            u.emu_start(addr | 1, 0, count=4_000_000)
+        except UcError as e:
+            print("!! Unicorn error:", e, "pc=%x sp=%x lr=%x" % (
+                u.reg_read(UC_ARM_REG_PC), u.reg_read(UC_ARM_REG_SP), u.reg_read(UC_ARM_REG_LR)))
+            raise
+        assert self.stop_reason == "exit", "did not reach EXIT, pc=%x" % u.reg_read(UC_ARM_REG_PC)
+
+    def rd(self, addr):
+        return struct.unpack("<I", bytes(self.uc.mem_read(addr, 4)))[0]
+
+    def wr(self, addr, v):
+        self.uc.mem_write(addr, struct.pack("<I", v & 0xffffffff))
+
+
+def main():
+    payload = BIN.read_bytes()
+    print("payload %d B" % len(payload))
+    emu = Emu(payload)
+    E = emu
+
+    # ---- 1) hook1 全链路 ----
+    sp0 = STK + 0x18000
+    emu.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 0x1111, UC_ARM_REG_R1: 0x2222, UC_ARM_REG_R2: 0x3333,
+                             UC_ARM_REG_R3: 0x4444, UC_ARM_REG_R4: 0x5555, UC_ARM_REG_R7: 0x7f0}, sp=sp0)
+    print("hook1 hits:", emu.hits)
+    print("LOG1:", "".join(emu.logs)); emu.logs.clear()
+    print("dbg sys=%x g_err=%x tc=%x" % (emu.rd(CODE+S("g_sys")), emu.rd(CODE+S("g_err")), emu.rd(CODE+S("g_ticker"))))
+    print("stubcalls:", emu.stubcalls[:20]); print("ticker[0]=%x" % emu.rd(CODE+S("g_ticker")))
+    assert emu.rd(CODE + S("g_attached")) == 1, "g_attached"
+    assert emu.rd(CODE + S("g_running")) == 1, "g_running"
+    print("after hook1, sp=%x (expect %x)" % (E.uc.reg_read(UC_ARM_REG_SP), sp0))
+    print("LOG1:", "".join(emu.logs)); emu.logs.clear()
+
+    # ---- 2) tick #1 → canvas_create ----
+    t_sp = STK + 0x10000
+    emu.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=t_sp)
+    assert E.rd(CODE + S("g_cv_done")) == 1 and E.rd(CODE + S("g_cv_ok")) == 1, "cv_done/cv_ok"
+    print("LOG2:", repr("".join(emu.logs))); emu.logs.clear()
+
+    # ---- 3) 伪造一次 probe 结果 → tick #2 → SHOW ----
+    scr = CODE + S("g_scr")
+    sig = 1
+    E.wr(scr + 0x18, sig); E.wr(scr + 0x1c, 1)
+    base = scr + 0x280 + 0 * 64
+    for i, v in enumerate([1, 1, 6, 4000, 3000, 2000, 1500, 40, 30, 1, 0, 0, 0, 0, 0, sig]):
+        E.wr(base + i * 4, v)
+    emu.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=t_sp)
+    out = "".join(emu.logs); emu.logs.clear()
+    print("LOG3:", repr(out))
+    print("dbg[3]=%d x=%d y=%d w=%d h=%d" % (E.rd(CODE + S("g_dbg") + 12), E.rd(CODE + S("g_dbg") + 20),
+          E.rd(CODE + S("g_dbg") + 24), E.rd(CODE + S("g_dbg") + 28), E.rd(CODE + S("g_dbg") + 32)))
+    assert "SHOW sig " in out, "SHOW not reached"
+    # 检查帧缓冲写入了框像素（非零）
+    fb = bytes(E.uc.mem_read(FB, 640 * 480 * 2))
+    nz = sum(1 for b in fb if b)
+    print("framebuffer nonzero bytes:", nz)
+    assert nz > 0
+
+    # ---- 4) hook0 全链路 ----
+    sample = None
+    if SAMPLE.is_dir():
+        for p in sorted(SAMPLE.rglob("*")):
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"):
+                sample = p; break
+    if sample is None:
+        print("WARN: no sample jpg; skip hook0"); return
+    data = sample.read_bytes()[:0x4000]
+    E.uc.mem_write(BUF, data)
+    before = dict(r1=BUF, r2=len(data), r3=0x3333, r4=0x4141, r5=0x5151, r6=0x6161, r7=0x7171)
+    sp_h0 = STK + 0x8000
+    regs = {UC_ARM_REG_R0: 0x11, UC_ARM_REG_R1: before["r1"], UC_ARM_REG_R2: before["r2"],
+            UC_ARM_REG_R3: before["r3"], UC_ARM_REG_R4: before["r4"], UC_ARM_REG_R5: before["r5"],
+            UC_ARM_REG_R6: before["r6"], UC_ARM_REG_R7: before["r7"]}
+    emu.call(CODE + S("fx_hook0_entry"), regs, sp=sp_h0)
+    print("hook0 hits:", emu.hits)
+    got = {k: E.uc.reg_read(r) for k, r in [("r1", UC_ARM_REG_R1), ("r2", UC_ARM_REG_R2), ("r3", UC_ARM_REG_R3),
+                                             ("r4", UC_ARM_REG_R4), ("r5", UC_ARM_REG_R5), ("r6", UC_ARM_REG_R6),
+                                             ("r7", UC_ARM_REG_R7)]}
+    print("after hook0: r0=%x sp=%x (expect %x) regs=%s" % (E.uc.reg_read(UC_ARM_REG_R0),
+          E.uc.reg_read(UC_ARM_REG_SP), sp_h0, {k: hex(v) for k, v in got.items()}))
+    assert E.uc.reg_read(UC_ARM_REG_R0) == 0x77 and E.uc.reg_read(UC_ARM_REG_SP) == sp_h0
+    assert got == before, "caller regs clobbered"
+    print("sample:", sample.name, "sigcnt=", E.rd(scr + 0x18), "okcnt=", E.rd(scr + 0x1c))
+
+    # ---- 5) tick #3 → 第二次 SHOW ----
+    emu.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=t_sp)
+    out = "".join(emu.logs); emu.logs.clear()
+    print("LOG5:", repr(out[:600]))
+    # ---- 6) 同其他模块：core 调 on() 即完成挂载（不过触摸/不靠 probe） ----
+    e2 = Emu(payload)
+    e2.call(CODE + S("fx_mod_on"), {UC_ARM_REG_R0: 1}, sp=sp0)
+    l6 = "".join(e2.logs)
+    print("LOG6:", repr(l6[:400]))
+    assert e2.rd(CODE + S("g_attached")) == 1 and e2.rd(CODE + S("g_running")) == 1, "mod_on attach"
+    assert "ATTACH ok" in l6, "mod_on should attach"
+    print("ALL OK")
+
+
+if __name__ == "__main__":
+    main()
