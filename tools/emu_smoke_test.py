@@ -279,6 +279,23 @@ def main():
     print("dbg[3]=%d x=%d y=%d w=%d h=%d" % (E.rd(CODE + S("g_dbg") + 12), E.rd(CODE + S("g_dbg") + 20),
           E.rd(CODE + S("g_dbg") + 24), E.rd(CODE + S("g_dbg") + 28), E.rd(CODE + S("g_dbg") + 32)))
     assert "SHOW sig " in out, "SHOW not reached"
+
+    # ---- 3b) 第49轮：层栈全空（layer cur=0xffffffff）→ 门控兜底返回 2 → 仍应放行 SHOW ----
+    # 假 ViewManager 的 layer 节点在 DAT+0x520（cur 字段在 +0）
+    E.wr(DAT + 0x520, 0xffffffff)
+    sig2 = 2
+    E.wr(scr + 0x18, sig2); E.wr(scr + 0x1c, 2)
+    base2 = scr + 0x280 + 1 * 64
+    for i, v in enumerate([1, 1, 6, 4100, 3000, 2000, 1500, 40, 30, 1, 0, 0, 0, 0, 0, sig2]):
+        E.wr(base2 + i * 4, v)
+    emu.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=t_sp)
+    out = "".join(emu.logs); emu.logs.clear()
+    print("LOG3b:", repr(out))
+    print("dbg[26] gate=%d (expect 2)" % E.rd(CODE + S("g_dbg") + 26 * 4))
+    assert E.rd(CODE + S("g_dbg") + 26 * 4) == 2, "empty-stack fallback gate should be 2"
+    assert "SHOW sig " in out, "empty-stack fallback should still SHOW"
+    E.wr(DAT + 0x520, 0)
+    E.wr(scr + 0x18, sig); E.wr(scr + 0x1c, 1)
     # 检查帧缓冲写入了框像素（非零）
     fb = bytes(E.uc.mem_read(FB, 640 * 480 * 2))
     nz = sum(1 for b in fb if b)

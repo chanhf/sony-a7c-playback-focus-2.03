@@ -41,8 +41,8 @@ MAPS = OFFSETS / "maps_live35.txt"
 BASE_LIBOBJ = 0x06432000
 BASE_VU2 = 0x16c54000
 BASE_FSYS = 0x04af7000
-BASE_VU6 = 0x13d53000   # viewUnified6.so（ViewExecuteConfirmDlg，maps_live35 0x13d53000-0x13deb000）
 DLROLL = 0x0e4423c8
+# 第48轮：viewUnified6.so 不再进 RLC1（按需 dlopen，扫描时可能未映射 → reloc_nolib → ERR）
 
 HOOK0_RT = BASE_FSYS + 0x19088     # libInfraFsys Fsys_Read 入口
 HOOK0_SZ = 12
@@ -76,7 +76,7 @@ CFLAGS = [
     "-Wl,--build-id=none",
     "-Wl,-e,fx_hook0_entry",
     f"-DPB_LIBOBJ={BASE_LIBOBJ:#x}u", f"-DPB_VU2={BASE_VU2:#x}u",
-    f"-DPB_FSYS={BASE_FSYS:#x}u", f"-DPB_DLROLL={DLROLL:#x}u", f"-DPB_VU6={BASE_VU6:#x}u",
+    f"-DPB_FSYS={BASE_FSYS:#x}u", f"-DPB_DLROLL={DLROLL:#x}u",
     "-I", str(SRC),
 ]
 
@@ -304,12 +304,12 @@ def main() -> int:
 
     # ---- 3. g_tbl 校验 ----
     g_tbl = need("g_tbl")
-    n_expect = 54
+    n_expect = 50
     vals = list(struct.unpack_from(f"<{n_expect}I", payload, g_tbl))
     # 期望表：从源码初始值里抽取（PB_LIBOBJ+0x.. / PB_VU2+0x.. / PB_FSYS+0x..+1 / PB_DLROLL）
     src = (SRC / "pb_focus_mod.c").read_text(encoding="utf-8")
     tab = src[src.index("static volatile u32 g_tbl"):src.index("/* 汇编钩子入口")]
-    base_map = {"PB_LIBOBJ": BASE_LIBOBJ, "PB_VU2": BASE_VU2, "PB_FSYS": BASE_FSYS, "PB_DLROLL": DLROLL, "PB_VU6": BASE_VU6}
+    base_map = {"PB_LIBOBJ": BASE_LIBOBJ, "PB_VU2": BASE_VU2, "PB_FSYS": BASE_FSYS, "PB_DLROLL": DLROLL}
     exp = {}
     for m in re.finditer(r"\[(T_\w+)\]\s*=\s*([A-Z0-9_]+)\s*(?:\+\s*(0x[0-9a-fA-F]+)u?)?(\s*\+\s*1u)?", tab):
         name, b, off, plus1 = m.group(1), m.group(2), m.group(3), m.group(4)

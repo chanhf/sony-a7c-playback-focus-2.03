@@ -43,9 +43,7 @@ typedef uintptr_t  uptr;
 #ifndef PB_DLROLL
 #define PB_DLROLL 0x0e4423c8u
 #endif
-#ifndef PB_VU6
-#define PB_VU6    0x13d53000u   /* viewUnified6.so（ViewExecuteConfirmDlg —— 通用执行确认对话框视图，第42轮） */
-#endif
+/* 第48轮：PB_VU6（viewUnified6.so）已删 —— 那只诊断钩子早摘了，RLC1 不再声明按需加载的 viewUnified6.so */
 
 /* ---------- 指针表（运行时地址初值；mt2mod 转成 link 值 + RLC1） ---------- */
 #include "pb_tbl.h"
@@ -98,12 +96,8 @@ static volatile u32 g_tbl[T_N] = {
     [T_FSOPEN12]        = PB_FSYS + 0x1e588u + 1u,       /* Fsys_Open + 12（hook2 = Fsys_Open 入口） */
     [T_GET_MENU]        = PB_VU2 + 0x04a4025u,           /* getMenuExistenceStatus：读状态字 bit1（菜单/弹窗打开时=1） */
     [T_GET_CAUTION]     = PB_VU2 + 0x04a4ae5u,           /* getCautionModeStatus：读状态字 bit14（caution/消息确认对话框打开=1） */
-    [T_VCONT]           = PB_VU2 + 0x21fc52u + 1u,       /* ViewCautionToInstance 续点 0x21fc52（Thumb 位；hook3 8B patch 后跳这里） */
     [T_LKM_NUM]         = PB_LIBOBJ + 0x149261u,         /* LkmLayerinfoIF::GetLogicalLayerNum（Thumb 位自带） */
     [T_LKM_VIS]         = PB_LIBOBJ + 0x14927du,         /* LkmLayerinfoIF::IsVisibleLayer(int) */
-    [T_CLCONT]          = PB_LIBOBJ + 0x617244u + 1u,    /* WidgetSystem::createLayer 续点 0x617244（hook4 8B patch 后跳这里） */
-    [T_ECD]             = PB_VU6 + 0x5249du,             /* ViewExecuteConfirmDlgToInstance（Thumb 位自带） */
-    [T_ECDCONT]         = PB_VU6 + 0x524a4u + 1u,        /* ViewExecuteConfirmDlgToInstance 续点 0x524a4（hook5 8B patch 后跳这里） */
     [T_VM]              = PB_LIBOBJ + 0x148d34cu,        /* pViewManager 全局指针（第44轮：ViewManager 图层栈门控） */
     [T_VSPB]            = PB_VU2 + 0x0b115a8u,           /* ViewSinglePb vtable：和 view 对象 +0 的 vptr 比较 */
 };
@@ -1005,7 +999,13 @@ static u32 vm_gate_single_pb(void)
         u32 vp = *(volatile u32 *)((uptr)ev);
         return (vp == (u32)(uptr)g_tbl[T_VSPB]) ? 1u : 0u;
     }
-    return 0u;
+    /* 第49轮：层栈全空（4 层 cur 全是 0xffffffff）→ 返回 2（"空栈兜底"）。
+       现场（dh501/dh502）：PB 0→PB 1 重进回放后 ViewManager 四层 cur 全 -1，但屏上单张照片照常显示、
+       pvb 仍是 0x10（调用方已判）；此时门控旧逻辑给 0 → 一直无框，直到按 fn 放大/取消放大重建层栈
+       （layer[1] cur 恢复 0xe → ViewSinglePb）框才回来。上游 pbf_refresh_preview_visible 对
+       "从未识别到 preview" 也是 fail-open 兜底；这里同理：没有任何活跃层 → 认为单张全览可见。
+       返回 2 而不是 1，便于联机 RAM 读 g_dbg[26]/日志 "VMG 2" 区分兜底路径与正常 VSPB 路径。 */
+    return 2u;
 }
 
 /* ---------- ticker onAnimate ---------- */
@@ -1073,7 +1073,8 @@ void fx_tick(void *self)
     }
     {
         /* 第44轮：ViewManager 图层栈门控（上游路线）：最顶活跃层的当前视图必须是 ViewSinglePb。
-           删除确认 / 发送到手机等对话框压在更高的 layer 上 → 顶层不是 ViewSinglePb → 隐藏绿框。 */
+           删除确认 / 发送到手机等对话框压在更高的 layer 上 → 顶层不是 ViewSinglePb → 隐藏绿框。
+           第49轮：vg==2 = 层栈全空兜底（PB 1 重进回放后层 cur 全 -1 的现场）→ 放行；只有 0 才隐藏。 */
         u32 vg = vm_gate_single_pb();
         g_dbg[26] = vg;
         if (vg != g_vm_gate) { g_vm_gate = vg; log_num_free("VMG ", vg); }
