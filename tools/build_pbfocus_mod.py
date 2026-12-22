@@ -44,12 +44,14 @@ BASE_FSYS = 0x04af7000
 DLROLL = 0x0e4423c8
 # 第48轮：viewUnified6.so 不再进 RLC1（按需 dlopen，扫描时可能未映射 → reloc_nolib → ERR）
 
-HOOK0_RT = BASE_FSYS + 0x19088     # libInfraFsys Fsys_Read 入口
-HOOK0_SZ = 12
+# 第50轮：hook0/hook2 从函数入口挪到入口+8（8B），保留原厂入口前 8 字节
+# （LookPicker v2.3.1 指纹校验比对 8 个 libInfraFsys 函数入口前 8 字节，入口打补丁会 D0000004）
+HOOK0_RT = BASE_FSYS + 0x19090     # libInfraFsys Fsys_Read+8（原厂 sub sp,#0x14 起 8B）
+HOOK0_SZ = 8
 HOOK1_RT = BASE_LIBOBJ + 0x6184b4  # libObj postMousePress 尾部 bl
 HOOK1_SZ = 8
-HOOK2_RT = BASE_FSYS + 0x1e57c     # libInfraFsys Fsys_Open 入口（路径分类：JPG/RAW/其它）
-HOOK2_SZ = 12
+HOOK2_RT = BASE_FSYS + 0x1e584     # libInfraFsys Fsys_Open+8（原厂 sub sp,#0x14 起 8B）
+HOOK2_SZ = 8
 # 第47轮：第40–42轮的三只诊断钩子（ViewCautionToInstance / createLayer / ViewExecuteConfirmDlgToInstance）
 # 真机全证伪且上游无此路线 → 已从源码摘除，只保留 hook0/1/2。
 

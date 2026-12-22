@@ -6,10 +6,11 @@
  *      RLC1 重定位，core 加载时按本次开机实际基址重算）。
  *   - 代码用 zig cc -fPIC 编译（Thumb-2），自身数据一律 PC 相对寻址，
  *     状态在模块自己的 bss（core 在 code 之后分配并清零）。
- *   - 两个 hook（见 pb_hooks.S）：
- *       hook0  libInfraFsys.so +0x19088  Fsys_Read 入口（12B）
- *              → 读完返回后进 fx_post()，C 版 probe_after_read() 解析 EXIF
+ *   - 三个 hook（见 pb_hooks.S）：
+ *       hook0  libInfraFsys.so +0x19090  Fsys_Read 入口 +8（8B；第50轮从入口 0x19088 挪来，
+ *              避开 LookPicker 对入口前 8 字节的指纹校验）→ fx_post() 解析 EXIF
  *                (Sony MakerNote 0x2027 → refW,refH,cx,cy；0x2037 → fw,fh)
+ *       hook2  libInfraFsys.so +0x1e584  Fsys_Open 入口 +8（8B；同上）→ fx_open_hit(path)
  *       hook1  libObj.so +0x6184B4  postMousePress 尾部 bl（8B）
  *              → fx_attach()（建 ticker 心跳层，和 RAM 版同一入口）
  *
@@ -91,9 +92,9 @@ static volatile u32 g_tbl[T_N] = {
     [T_GFX_FBH]         = PB_LIBOBJ + 0x0612301u,
     [T_PANEL_ROT]       = PB_VU2 + 0x055dbcd,
     [T_VIEW_PAT]        = PB_VU2 + 0x055d985u,
-    [T_FSREAD12]        = PB_FSYS + 0x19094u + 1u,      /* Fsys_Read+12（Thumb 位） */
+    [T_FSREAD12]        = PB_FSYS + 0x19098u + 1u,      /* Fsys_Read + 0x10（第50轮：hook0 挪到入口+8，续点=0x19098 add r1,pc） */
     [T_DL_ROLL]         = PB_DLROLL,
-    [T_FSOPEN12]        = PB_FSYS + 0x1e588u + 1u,       /* Fsys_Open + 12（hook2 = Fsys_Open 入口） */
+    [T_FSOPEN12]        = PB_FSYS + 0x1e58cu + 1u,      /* Fsys_Open + 0x10（第50轮：hook2 挪到入口+8，续点=0x1e58c add r1,pc） */
     [T_GET_MENU]        = PB_VU2 + 0x04a4025u,           /* getMenuExistenceStatus：读状态字 bit1（菜单/弹窗打开时=1） */
     [T_GET_CAUTION]     = PB_VU2 + 0x04a4ae5u,           /* getCautionModeStatus：读状态字 bit14（caution/消息确认对话框打开=1） */
     [T_LKM_NUM]         = PB_LIBOBJ + 0x149261u,         /* LkmLayerinfoIF::GetLogicalLayerNum（Thumb 位自带） */

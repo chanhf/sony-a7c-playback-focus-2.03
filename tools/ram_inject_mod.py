@@ -2,9 +2,9 @@
 """ram_inject_mod.py — 把 SMOD v2「回放焦点显示」payload 直接 RAM 注入当前开机（绕开 SD 模块加载器）。
 用当前 boot 的库基址重定向 g_tbl（与 core 的 RLC1 等价：new = cur_base + (v - ref_lo)），
 写到 rwxp 线程栈底零页（payload + bss），再按 core 同款模板装 hook（3 个，与 build_pbfocus_mod.py 一致）：
-  hook0 libInfraFsys+0x19088 (12B)  Fsys_Read 入口
+  hook0 libInfraFsys+0x19090 (8B)   Fsys_Read 入口+8（第50轮，保留入口前 8 字节）
   hook1 libObj+0x6184B4      (8B)   postMousePress 尾部 bl → fx_attach
-  hook2 libInfraFsys+0x1E57C (12B)  Fsys_Open 入口（路径分类）
+  hook2 libInfraFsys+0x1E584 (8B)   Fsys_Open 入口+8（路径分类；第50轮）
 （第47轮起摘除第40–42轮的 hook3/4/5 诊断钩子——真机证伪、上游无此路线。）
 所有偏移/大小都从 ELF 符号现取（重编译后不必手改）。rwxp 列表当场现取。
 注意（B36）：每测一版必须冷启后重新注入；同 boot 绝不做第二次 attach。
@@ -36,9 +36,10 @@ SPAN = {'libObj.so': (0x06432000, 0x078C6000), 'viewUnified2.so': (0x16C54000, 0
 # 第47轮：第40–42轮的三只诊断钩子（hook3 ViewCautionToInstance / hook4 createLayer / hook5 ViewExecuteConfirmDlgToInstance）
 # 真机全证伪且上游无此路线 → 已摘除（hook3 还带 r0 未恢复 bug），只保留 hook0/1/2。
 HOOKS = [
-    ('fx_hook0_entry', 'libInfraFsys.so', 0x19088, 12, '2de9f04f0e467f4985b00546'),
+    # 第50轮：hook0/hook2 挪到入口+8（8B），保留入口前 8 字节原厂不动 → LookPicker 指纹校验可通过
+    ('fx_hook0_entry', 'libInfraFsys.so', 0x19090,  8, '85b0054602209246'),
     ('fx_hook1_entry', 'libObj.so',       0x6184b4,  8, 'fff776ff07f11407'),
-    ('fx_hook2_entry', 'libInfraFsys.so', 0x1e57c,  12, '2de9f0430d46394985b00446'),
+    ('fx_hook2_entry', 'libInfraFsys.so', 0x1e584,  8, '85b0044601209046'),
 ]
 
 

@@ -6,7 +6,7 @@
   hook1 入口（fx_hook1_entry → fx_attach → 原厂 bl 目标桩 → fx_hook1_ret → EPI 桩）
   fx_tick #1（canvas_create：cv0..cv ok）
   fx_tick #2（PB/ROT → map_focus → overlay_show → canvas_clear → draw_box → canvas_commit → SHOW 日志）
-  hook0 入口（fx_hook0_entry → fx_tramp → Fsys_Read+12 桩 → fx_post → probe_after_read → 恢复返回）
+  hook0 入口（第50轮：fx_hook0_entry【Fsys_Read+8】→ 影子帧 → 续点 0x19098 桩 → 收尾 pop 到 fx_post → probe_after_read → 用原厂 O 帧恢复返回）
   fx_tick #3（新 sig 再次 SHOW）
 
 任何未预期内存访问 / 未定义指令 / 寄存器-栈不还原都会以断言失败暴露。
@@ -178,18 +178,18 @@ class Emu:
             uc.reg_write(UC_ARM_REG_PC, EXIT | 1)
             return
         elif idx == T["FSREAD12"]:
-            # 模拟 Fsys_Read+12 起：movs r0,#2 ; mov sl,r2 ; ... 由真实库执行，直至 epilogue
-            # add sp,#0x14; pop.w {r4-r11, lr/pc}  → pc=lr(=fx_post|1)
-            self.hits.append("fsread12 r5=%x r6=%x sl_pre=%x r2=%x r1=%x sp=%x lr=%x" %
-                             (uc.reg_read(UC_ARM_REG_R5), uc.reg_read(UC_ARM_REG_R6),
-                              uc.reg_read(UC_ARM_REG_R10), r2, r1, sp, lr))
-            sp2 = sp + 0x14
-            regs = struct.unpack("<9I", bytes(uc.mem_read(sp2, 36)))
+            # 第50轮新续点（Fsys_Read+0x10 = 0x19098）：桩模拟余下函数体 + 原厂收尾
+            #   add r7,#0xc; mov sp,r7; pop.w {r4-r11,pc} —— 帧 F 在 sp+0x14（r7 帧指针口径）
+            self.hits.append("fsread_resume r0=%x r1=%x r5=%x r6=%x sl=%x r2=%x sp=%x lr=%x" %
+                             (r0, r1, uc.reg_read(UC_ARM_REG_R5), uc.reg_read(UC_ARM_REG_R6),
+                              uc.reg_read(UC_ARM_REG_R10), r2, sp, lr))
+            p = sp + 0x14
+            regs = struct.unpack("<9I", bytes(uc.mem_read(p, 36)))
             for reg, v in zip([UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
                                UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11,
                                UC_ARM_REG_LR], regs):
                 uc.reg_write(reg, v)
-            uc.reg_write(UC_ARM_REG_SP, sp2 + 36)
+            uc.reg_write(UC_ARM_REG_SP, p + 36)
             n(0x77)  # Fsys_Read 返回值
             uc.reg_write(UC_ARM_REG_PC, regs[8] | 1)
             return
@@ -312,20 +312,25 @@ def main():
         print("WARN: no sample jpg; skip hook0"); return
     data = sample.read_bytes()[:0x4000]
     E.uc.mem_write(BUF, data)
-    before = dict(r1=BUF, r2=len(data), r3=0x3333, r4=0x4141, r5=0x5151, r6=0x6161, r7=0x7171)
-    sp_h0 = STK + 0x8000
-    regs = {UC_ARM_REG_R0: 0x11, UC_ARM_REG_R1: before["r1"], UC_ARM_REG_R2: before["r2"],
-            UC_ARM_REG_R3: before["r3"], UC_ARM_REG_R4: before["r4"], UC_ARM_REG_R5: before["r5"],
-            UC_ARM_REG_R6: before["r6"], UC_ARM_REG_R7: before["r7"]}
+    # 第50轮：进 fx_hook0_entry 时原厂已做 push.w {r4-r11,lr}（O 帧在 S..S+0x23）
+    #   并 mov r6,r1（buf）、ldr r1,[pc]（=0x40edc）→ 这里按该现场摆好 O 帧与寄存器。
+    sp_h0 = STK + 0x8004         # S：真机口径 E(0 mod 8) - 36 → S ≡ 4 mod 8（用来验证 C 调用对齐）
+    O = [0x4141, 0x5151, 0x6161, 0x7171, 0x8181, 0x9191, 0xa1a1, 0xb1b1, EXIT | 1]
+    E.uc.mem_write(sp_h0, struct.pack("<9I", *O))
+    regs = {UC_ARM_REG_R0: 0x11, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(data),
+            UC_ARM_REG_R3: 0x3333, UC_ARM_REG_R4: 0x4141, UC_ARM_REG_R5: 0x5151,
+            UC_ARM_REG_R6: BUF, UC_ARM_REG_R7: 0x7171, UC_ARM_REG_R8: 0x8181,
+            UC_ARM_REG_R9: 0x9191, UC_ARM_REG_R10: 0xa1a1, UC_ARM_REG_R11: 0xb1b1}
     emu.call(CODE + S("fx_hook0_entry"), regs, sp=sp_h0)
     print("hook0 hits:", emu.hits)
-    got = {k: E.uc.reg_read(r) for k, r in [("r1", UC_ARM_REG_R1), ("r2", UC_ARM_REG_R2), ("r3", UC_ARM_REG_R3),
-                                             ("r4", UC_ARM_REG_R4), ("r5", UC_ARM_REG_R5), ("r6", UC_ARM_REG_R6),
-                                             ("r7", UC_ARM_REG_R7)]}
-    print("after hook0: r0=%x sp=%x (expect %x) regs=%s" % (E.uc.reg_read(UC_ARM_REG_R0),
-          E.uc.reg_read(UC_ARM_REG_SP), sp_h0, {k: hex(v) for k, v in got.items()}))
-    assert E.uc.reg_read(UC_ARM_REG_R0) == 0x77 and E.uc.reg_read(UC_ARM_REG_SP) == sp_h0
-    assert got == before, "caller regs clobbered"
+    got = {k: E.uc.reg_read(r) for k, r in [("r4", UC_ARM_REG_R4), ("r5", UC_ARM_REG_R5), ("r6", UC_ARM_REG_R6),
+                                             ("r7", UC_ARM_REG_R7), ("r8", UC_ARM_REG_R8), ("r9", UC_ARM_REG_R9),
+                                             ("r10", UC_ARM_REG_R10), ("r11", UC_ARM_REG_R11)]}
+    print("after hook0: r0=%x sp=%x (expect %x) r4..r11=%s" % (E.uc.reg_read(UC_ARM_REG_R0),
+          E.uc.reg_read(UC_ARM_REG_SP), sp_h0 + 0x24, {k: hex(v) for k, v in got.items()}))
+    assert E.uc.reg_read(UC_ARM_REG_R0) == 0x77 and E.uc.reg_read(UC_ARM_REG_SP) == sp_h0 + 0x24
+    assert got == {"r4": 0x4141, "r5": 0x5151, "r6": 0x6161, "r7": 0x7171,
+                   "r8": 0x8181, "r9": 0x9191, "r10": 0xa1a1, "r11": 0xb1b1}, "caller regs clobbered"
     print("sample:", sample.name, "sigcnt=", E.rd(scr + 0x18), "okcnt=", E.rd(scr + 0x1c))
 
     # ---- 5) tick #3 → 第二次 SHOW ----

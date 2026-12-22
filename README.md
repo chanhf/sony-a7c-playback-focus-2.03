@@ -11,8 +11,8 @@ Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF
 - **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
   及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
   —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
-- 产物：`build/回放焦点显示.mod`（14248 B，sha256 `8465a8ec…09ac`，code 13720 B，bss 8392 B，3 hooks，RLC1 50 条 / 4 库）
-- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收；2026-12-21 加入 ViewManager 层栈门控并摘除三只诊断钩子后再次真机验收；同日第 48 轮清理死表项去 viewUnified6（14312→14248 B）；第 49 轮加「层栈全空兜底」VMG 2，RAM 注入真机验收「可以了」）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页/删除确认/发送到手机隐藏、按 fn 放大（ViewZoomPb）自动隐藏且退出放大后绿框回来、回取景再进回放（PB 0→PB 1）后绿框直接照常显示（不再依赖放大校准）、回取景对焦不崩。
+- 产物：`build/回放焦点显示.mod`（14216 B，sha256 `d70dc541…d0c4`，code 13688 B，bss 8392 B，3 hooks，RLC1 50 条 / 4 库）
+- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收；2026-12-21 加入 ViewManager 层栈门控并摘除三只诊断钩子后再次真机验收；同日第 48 轮清理死表项去 viewUnified6（14312→14248 B）；第 49 轮加「层栈全空兜底」VMG 2；**第 50 轮把 hook0/hook2 从函数入口挪到入口 +8，保留原厂入口前 8 字节，与 LookPicker v2.3.1 共存（修 D0000004）**，RAM 注入真机验收「可以了」）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页/删除确认/发送到手机隐藏、按 fn 放大（ViewZoomPb）自动隐藏且退出放大后绿框回来、回取景再进回放（PB 0→PB 1）后绿框直接照常显示（不再依赖放大校准）、回取景对焦不崩、与 LookPicker 同开不冲突。
 
 > 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
 > 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
@@ -89,9 +89,9 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 
 | 钩子 | 位置 | 打掉 | 作用 |
 |---|---|---|---|
-| hook0 | `libInfraFsys.so+0x19088`（`Fsys_Read` 入口） | 12 B（`push.w {r4-r11,lr}; mov r6,r1; ldr r1,[pc,#0x1fc]; sub sp,#0x14; mov r5,r0`） | 入口跳 `fx_hook0_entry` → 放回原厂序言（`fx_tramp`）→ 回跳 `Fsys_Read+12`；原厂 epilogue 的 `pop … pc` 回到 `fx_post`：调用 C 版 `probe_after_read(buf,len)` 解析 EXIF 写 `g_scr` 槽 + 照片记录表 `g_media`，保留返回值原样返回 |
+| hook0 | `libInfraFsys.so+0x19090`（`Fsys_Read` 入口 +8，第 50 轮挪来） | 8 B（`sub sp,#0x14; mov r5,r0; movs r0,#2; mov sl,r2`） | 入口前 8 字节（`push.w {r4-r11,lr}; mov r6,r1; ldr r1,[pc,#0x1fc]`）保持原厂不动（LookPicker 校验比对入口前 8 字节）。`fx_hook0_entry` 在 S 下方压 40 B 影子帧（`buf/len/fd` + `fx_post`），复刻 4 条被替换指令 → 回跳 `Fsys_Read+0x10`（`add r1,pc`，跳前恢复 `r1=0x40edc`）；原厂 r7 帧指针收尾 `pop.w {r4-r11,pc}` 正好弹出影子帧 → `fx_post` 调 `probe_after_read(buf,len,fd)` 写 `g_scr` 槽 + `g_media` 记录表，再用原厂入口 O 帧恢复调用者 r4-r11/lr 返回，返回值原样保留 |
 | hook1 | `libObj.so+0x6184B4`（`postMousePress` 尾部 `bl 0x6183A4`） | 8 B（连同下一条 `add.w r7,r7,#0x14`） | `fx_hook1_entry` → `fx_attach()` 建 ticker 心跳层（兜底；AUTO_ON 时 core 在 UI 线程调 `on()` 已 attach）→ 跳原厂 bl 目标；`fx_hook1_ret` 补回 `add.w r7,r7,#0x14` 再跳 `libObj+0x6184BC` |
-| hook2 | `libInfraFsys.so+0x1e57C`（`Fsys_Open` 入口） | 12 B（`push.w {r4,r5,r6,r7,r8,sb,lr}; mov r5,r1; ldr r1,[pc,#0xe4]; sub sp,#0x14; mov r4,r0`） | `fx_hook2_entry` → `fx_open_hit(path)` 路径分类（DCIM 且非 THMBNL：`.jpg/.jpeg/.jpe`→JPG、`.arw`→RAW、其它→隐藏；非 DCIM 忽略）→ `fx_tramp2` 复原序言（含 `mov r8,r2`、`movw/movt r1=0x3d3c4`）→ 回跳 `Fsys_Open+0x1e588` |
+| hook2 | `libInfraFsys.so+0x1e584`（`Fsys_Open` 入口 +8，第 50 轮挪来） | 8 B（`sub sp,#0x14; mov r4,r0; movs r0,#1; mov r8,r2`） | 入口前 8 字节（`push.w {r4-r8,sb,lr}; mov r5,r1; ldr r1,[pc,#0xe4]`）保持原厂不动。`fx_hook2_entry`（此时 r0 仍是原厂 path）→ `fx_open_hit(path)` 路径分类（DCIM 且非 THMBNL：`.jpg/.jpeg/.jpe`→JPG、`.arw`→RAW、其它→隐藏；非 DCIM 忽略）→ 复刻 4 条 → 回跳 `Fsys_Open+0x10`（跳前恢复 `r1=0x3d3c4`、`r0=1`） |
 
 ### 切格式/翻页怎么选焦点（记录表）
 
@@ -176,6 +176,16 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
 - **构建脚本假常量池槽（B37）**：`const_pool_slots()` 若按函数体线性反汇编，扫进函数末尾字面量池后会错位译出假的
   `ldr [pc]` → 假 `--data` 槽可能落在真 32 位指令中间 → mt2mod 报「整段 code 可干净反汇编」失败。
   已改为控制流遍历（同 `neon_audit`），不再踩池。
+- **与 LookPicker 冲突 `D0000004`（第 50 轮）**：LookPicker v2.3.1 扫描 `/mnt/mmca1/ZVC` 前会校验
+  `libInfraFsys.so`（大小 0x689CC、首 4KB FNV-1a `0xAACA868E`）并比对 **8 个函数入口的前 8 字节**签名
+  （0x18a0c / 0x18fc0 / 0x19088 Fsys_Read / 0x192a4 / 0x19e88 / 0x1a074 / 0x1a1dc / 0x1e57c Fsys_Open），
+  8 字节逐字节比较（校验函数 0xF00，`ldrb` ×8）。我们此前在 Fsys_Read/Fsys_Open **入口**打 12 B 跳板
+  （`dff800f0`+地址）破坏了入口字节 → 返回 -4 → 日志 `sd_scan d0000004`。修法：hook0/hook2 挪到
+  **入口 +8**（`0x19090` / `0x1e584`，8 B 跳板，入口 `push.w/mov/ldr` 保持原厂），Fsys_Read 的读后解析改用
+  「影子帧」：入口下方压 40 B（`buf/len/fd` + `fx_post|1`），原厂 `r7` 帧指针收尾的 `pop.w {r4-r11,pc}`
+  正好弹影子帧进 `fx_post`，再用原厂入口 O 帧恢复调用者返回。注意两处 +8 区间里仍保留原厂 `add r1,pc`
+  （`0x19098` / `0x1e58c`），回跳前必须恢复对应字面量（`0x40edc` / `0x3d3c4`）与 `r0`（2 / 1），
+  `r6=buf`、`r5=fd`、`sl=len` 也要回填。
 
 （RAM 注入阶段的完整台账在会话项目 `A7C_PB_FOCUS_BUGS.md` 第一至十八轮；摘录见 `docs/踩坑摘录.md`。）
 
