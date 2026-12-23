@@ -101,6 +101,11 @@ static volatile u32 g_tbl[T_N] = {
     [T_LKM_VIS]         = PB_LIBOBJ + 0x14927du,         /* LkmLayerinfoIF::IsVisibleLayer(int) */
     [T_VM]              = PB_LIBOBJ + 0x148d34cu,        /* pViewManager 全局指针（第44轮：ViewManager 图层栈门控） */
     [T_VSPB]            = PB_VU2 + 0x0b115a8u,           /* ViewSinglePb vtable：和 view 对象 +0 的 vptr 比较 */
+    /* 第51轮：缓存命中时相机只 Fsys_Open 不 Fsys_Read → g_media 没记录 → 模块自己补读文件头一次
+       （照上游 ZVE10-Plugin zvp_hal_read_sd_head：Fsys_Open(path,&fh,0) → Fsys_Read ≤16384B → Fsys_Close） */
+    [T_FSYS_OPEN]       = PB_FSYS + 0x1e57cu + 1u,      /* Fsys_Open 入口（Thumb 位；会再进本模块 hook2 → fx_open_hit） */
+    [T_FSYS_READ]       = PB_FSYS + 0x19088u + 1u,      /* Fsys_Read 入口（Thumb 位；会再进本模块 hook0 → probe_after_read 解析记账） */
+    [T_FSYS_CLOSE]      = PB_FSYS + 0x18fc0u + 1u,      /* Fsys_Close 入口（Thumb 位） */
 };
 
 /* 第47轮：删除第40–42轮的三只诊断钩子（hook3 ViewCautionToInstance / hook4 WidgetSystem::createLayer /
@@ -339,6 +344,18 @@ static volatile u32 g_sig_hash[8];
    改成模块自带的照片记录表：32 桶 × 16 word，按「格式 + 文件名 stem 哈希」索引，probe 提交时写入、不随环淘汰。
    e[0]=tag(hash，最后写) e[1]=kind e[2..8]=refw,refh,cx,cy,ori,fw,fh e[9]=ok(1 有焦点 / 2 无焦点) */
 static volatile u32 g_media[32 * 16];
+
+/* 第51轮：重启后相机对「缓存命中」的照片只调 Fsys_Open 不调 Fsys_Read → 模块的 g_media（重启即清）没记录
+   → fx_tick 查不到记录只能 HIDE k（旧版一直无框，直到按 fn 放大触发读盘才补上记录）。
+   照上游 ZVE10-Plugin zvp_hal_read_sd_head() 的做法：fx_open_hit 存下 DCIM 照片的完整路径；
+   tick 通过全部页面门控后若 kind=1/2 查无记录，就用 libInfraFsys 的 Fsys_Open/Fsys_Read/Fsys_Close
+   自己读文件头 0x4000 字节（Fsys_Read 会再进本模块 hook0 → probe_after_read，按正常流程解析并写 g_media）。
+   读不到就保持 HIDE（不显示遗留框）。同一张照片（同 hash）只补读一次，避免失败时每帧重试。 */
+#define FX_PATH_MAX 104
+static char g_path[3][FX_PATH_MAX];
+static volatile u32 g_path_ok[3];
+static volatile u32 g_rd_try[3];       /* 已尝试补读过的照片 hash（命中记录后清 0） */
+static u8 g_rbuf[0x4000] __attribute__((aligned(8)));
 
 /* 偏移合法性：off+need 不越界（避开指针加法溢出） */
 static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
@@ -958,7 +975,14 @@ void fx_open_hit(const char *path)
         u32 hh = 0;
         u32 kd = fx_classify_open(path, &hh);
         if (kd) {
-            if (kd == 1u || kd == 2u) g_name[kd] = hh;
+            if (kd == 1u || kd == 2u) {
+                g_name[kd] = hh;
+                /* 第51轮：存下完整路径，供「缓存命中无记录」时模块自读文件头（fx_self_read）用 */
+                int i = 0;
+                if (path) while (path[i] && i < FX_PATH_MAX - 1) { g_path[kd][i] = path[i]; i++; }
+                g_path[kd][i] = 0;
+                g_path_ok[kd] = (i > 0) ? 1u : 0u;
+            }
             g_cur_kind = kd;
             g_open_gen++;
             g_dbg[30] = kd;
@@ -966,6 +990,45 @@ void fx_open_hit(const char *path)
             if (g_log_on && g_open_gen <= 200u) { log_tag_n("KIND ", kd); log_hex_n("  hash ", hh); }
         }
     }
+}
+
+/* ---------- 第51轮：缓存命中无记录时模块自读文件头（照上游 ZVE10-Plugin src/hal/hal_fsys.c zvp_hal_read_sd_head） ----------
+   上游做法（原文）：s_fsys_open(path,&fh,0) → 循环 s_fsys_read(fh, buf+total, want≤16384) → s_fsys_close(fh)；
+   只在单张全览预览态调用（上游注释：严禁在删除弹窗/批量删除/菜单/网格视图期间调 read_sd_head）。
+   A7C 这边同样只在 fx_tick 通过全部页面门控（pb=1、pvb==0x10、menu=0、ViewManager 顶层=ViewSinglePb、caution=0）
+   且 g_media 查无当前照片记录时调用；读 0x4000 字节（= probe 的解析窗口上限），长度够 EXIF（真机实测 T4 982(JPG)/5218(ARW)）。
+   Fsys_Read 进入的是原厂入口 0x19088：hook0（+8）照常进 fx_post → probe_after_read(g_rbuf, len, fh) 解析并写 g_media；
+   Fsys_Open 进入原厂入口 0x1e57c：hook2（+8）照常 fx_open_hit(path)（同路径同 hash，只 g_open_gen++）。
+   读不到/打开失败 → 什么都不提交，tick 继续 HIDE（不显示遗留框）。 */
+typedef int (*fn_fsys_open_t)(const char *, int *, int);
+typedef int (*fn_fsys_read_t)(int, void *, u32);
+typedef int (*fn_fsys_close_t)(int);
+
+__attribute__((visibility("hidden"), noinline))
+static void fx_self_read(u32 ck, u32 h)
+{
+    int fh = -1;
+    int rc;
+    u32 total = 0;
+    if (ck > 2u || !g_path_ok[ck] || g_path[ck][0] == 0) return;
+    rc = ((fn_fsys_open_t)(uptr)g_tbl[T_FSYS_OPEN])(g_path[ck], &fh, 0);
+    g_dbg2[14] = (u32)rc;
+    if (rc != 0 || fh < 0) {
+        log_tag_n("SRF ", (u32)rc);
+        return;
+    }
+    while (total < 0x4000u) {
+        u32 want = 0x4000u - total;
+        int rd;
+        if (want > 16384u) want = 16384u;
+        rd = ((fn_fsys_read_t)(uptr)g_tbl[T_FSYS_READ])(fh, (void *)(uptr)(g_rbuf + total), want);
+        if (rd <= 0) break;
+        total += (u32)rd;
+    }
+    ((fn_fsys_close_t)(uptr)g_tbl[T_FSYS_CLOSE])(fh);
+    g_dbg2[14] = total;
+    log_num_free("SRD ", total);
+    log_hex_n("  sh ", h);
 }
 
 /* 第44轮：按上游 ZVE10-Plugin 的思路读 ViewManager 图层栈（zvp_menu_touch_is_single_pb_preview）：
@@ -1229,6 +1292,7 @@ void fx_tick(void *self)
             u32 h = g_name[ck];
             volatile u32 *me = (volatile u32 *)(g_media + ((h & 31u) << 4));
             if (me[0] == h && me[1] == ck) {
+                g_rd_try[ck] = 0;   /* 第51轮：记录命中 → 清掉「已尝试补读」标记（以后若被撞掉可再补读一次） */
                 g_dbg2[12] = me[9];
                 if (me[9] != 1u) {
                     if (g_shown) { overlay_hide(); g_shown = 0; log_raw("NOF k\n"); g_dbg[3] = 0; }
@@ -1248,6 +1312,18 @@ void fx_tick(void *self)
                 return;
             }
             g_dbg2[12] = 0;
+            /* 第51轮：查无记录（重启后相机对缓存命中的照片只 Fsys_Open 不 Fsys_Read）→ 模块按保存的路径
+               自读文件头一次（fx_self_read → Fsys_Open/Read/Close → hook0 probe 写 g_media）；
+               下一 tick 若记录已在就正常画框，读不到就继续按旧逻辑 HIDE k（不显示遗留框）。 */
+            if ((ck == 1u || ck == 2u) && g_path_ok[ck] && g_rd_try[ck] != h) {
+                g_rd_try[ck] = h;
+                g_dbg2[13] = g_dbg2[13] + 1u;
+                if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE k\n"); }
+                log_tag_n("SRD0 ", ck);
+                fx_self_read(ck, h);
+                g_last_sig = 0; g_dbg[3] = 0;
+                return;
+            }
             if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE k\n"); }
             g_last_sig = 0; g_dbg[3] = 0;
             return;

@@ -51,7 +51,10 @@
 #define T_LKM_VIS          47   /* libObj LkmLayerinfoIF::IsVisibleLayer(int) @0x14927d（逻辑层可见位图探针） */
 #define T_VM               48   /* libObj pViewManager 全局指针（0x148d34c）→ ViewManager 实例（第44轮 ViewManager 层栈门控） */
 #define T_VSPB             49   /* viewUnified2 ViewSinglePb vtable（0xb115a8）＝和历史 view 对象 +0 的 vptr 比较 */
-#define T_N                50
+#define T_FSYS_OPEN        50   /* 第51轮：libInfraFsys Fsys_Open 入口（0x1e57c|1）—— 缓存命中缺记录时模块自读文件头用（照上游 zvp_hal_read_sd_head） */
+#define T_FSYS_READ        51   /* 第51轮：libInfraFsys Fsys_Read 入口（0x19088|1）—— 调用会再经本模块 hook0 → probe_after_read 解析记账 */
+#define T_FSYS_CLOSE       52   /* 第51轮：libInfraFsys Fsys_Close 入口（0x18fc0|1）—— 读完关闭句柄 */
+#define T_N                53
 /* 第48轮（ERR 排查）：删掉第42轮诊断钩子遗留的 4 个表项 T_VCONT(旧46)/T_CLCONT(旧49)/T_ECD(旧50)/T_ECDCONT(旧51)。
    其中 T_ECD/T_ECDCONT 指向 viewUnified6.so —— 该库是 dlopen 按需加载的，若 mlv2 core 扫描 mods 时它还没映射，
    RLC1 的「声明的库必须都已映射」检查失败（reloc_apply 返回 -2 → mod invalid → 菜单显示 ERR）。

@@ -306,7 +306,7 @@ def main() -> int:
 
     # ---- 3. g_tbl 校验 ----
     g_tbl = need("g_tbl")
-    n_expect = 50
+    n_expect = 53   # 第51轮：+T_FSYS_OPEN/T_FSYS_READ/T_FSYS_CLOSE（缓存命中无记录时模块自读文件头）
     vals = list(struct.unpack_from(f"<{n_expect}I", payload, g_tbl))
     # 期望表：从源码初始值里抽取（PB_LIBOBJ+0x.. / PB_VU2+0x.. / PB_FSYS+0x..+1 / PB_DLROLL）
     src = (SRC / "pb_focus_mod.c").read_text(encoding="utf-8")

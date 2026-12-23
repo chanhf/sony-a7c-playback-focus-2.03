@@ -11,8 +11,8 @@ Sony **ILCE-7C（α7C）FW 2.03**：相册回放「单张全览」时，按 EXIF
 - **适用环境（Mods 加载器/适配层）**：[yyffqq261020-yu/sony-a7c-fw203-adapter](https://github.com/yyffqq261020-yu/sony-a7c-fw203-adapter)
   及 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin) 的 mlv2 core
   —— 本 `.mod` 的 SMOD v2 容器、RLC1 重定位、`AUTO_ON` 语义均按该环境编写。
-- 产物：`build/回放焦点显示.mod`（14216 B，sha256 `d70dc541…d0c4`，code 13688 B，bss 8392 B，3 hooks，RLC1 50 条 / 4 库）
-- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收；2026-12-21 加入 ViewManager 层栈门控并摘除三只诊断钩子后再次真机验收；同日第 48 轮清理死表项去 viewUnified6（14312→14248 B）；第 49 轮加「层栈全空兜底」VMG 2；**第 50 轮把 hook0/hook2 从函数入口挪到入口 +8，保留原厂入口前 8 字节，与 LookPicker v2.3.1 共存（修 D0000004）**，RAM 注入真机验收「可以了」）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页/删除确认/发送到手机隐藏、按 fn 放大（ViewZoomPb）自动隐藏且退出放大后绿框回来、回取景再进回放（PB 0→PB 1）后绿框直接照常显示（不再依赖放大校准）、回取景对焦不崩、与 LookPicker 同开不冲突。
+- 产物：`build/回放焦点显示.mod`（14732 B，sha256 `cc8127dffb6385ae2f7c9b3e4512ab9d24158cd8ca3698119bb492885e486fb9`，code 14192 B，bss 25112 B，3 hooks，RLC1 53 条 / 4 库）
+- 状态：**已真机验收**（RAM 注入多轮定位 + SD 模块形态 2026-12-20 验收；2026-12-21 加入 ViewManager 层栈门控并摘除三只诊断钩子后再次真机验收；同日第 48 轮清理死表项去 viewUnified6（14312→14248 B）；第 49 轮加「层栈全空兜底」VMG 2；**第 50 轮把 hook0/hook2 从函数入口挪到入口 +8，保留原厂入口前 8 字节，与 LookPicker v2.3.1 共存（修 D0000004）**；**第 51 轮加「缓存命中缺记录自读」：模型记录表 g_media 重启即清，缓存命中时相机只 Fsys_Open 不 Fsys_Read → tick 查无记录时按保存的 DCIM 路径自调 Fsys_Open→Fsys_Read≤16KB→Fsys_Close 补读一次并照常入表**，RAM 注入真机验收「可以了」）：JPG/ARW 对焦点绿框、切格式/翻旧照片不串位、横竖持自动切换、菜单/索引页/删除确认/发送到手机隐藏、按 fn 放大（ViewZoomPb）自动隐藏且退出放大后绿框回来、回取景再进回放（PB 0→PB 1）后绿框直接照常显示（不再依赖放大校准）、冷启后缓存命中的照片首次进回放即出框、回取景对焦不崩、与 LookPicker 同开不冲突。
 
 > 本仓库只包含我们自己的源码、脚本、文档与生成物，不含任何 Sony 固件或二进制。
 > 构建/验证需要的固件文件（`libObj.so` / `viewUnified2.so` / `libdig_level.so` / `libInfraFsys.so`）
@@ -58,9 +58,10 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 | 4 | 横竖持自动切换：读 `libdig_level` 的 roll（double，`|roll|>45°`）→ 框 12×18 并按原厂画面旋转重定标居中 | ✅ |
 | 5 | JPG + ARW 都支持（JPEG APP1 Exif 与裸 TIFF 同一解析器；C 版离线对齐 500/500） | ✅ |
 | 6 | 切格式（RAW↔JPG，缓存命中不重读盘）不串位：`Fsys_Open` 路径分类 + 按「格式+文件名」记录表选焦点 | ✅ 真机验收 |
-| 7 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、50 条 RLC1 重定位 / 4 库、AUTO_ON、3 钩） | ✅ 真机验收 |
+| 7 | 打包成 **SMOD v2 模块** `回放焦点显示.mod`（PIC、53 条 RLC1 重定位 / 4 库、AUTO_ON、3 钩） | ✅ 真机验收 |
 | 8 | 页面门控＝ViewManager 层栈（照上游 ZVE10-Plugin）：顶层活跃视图必须是 `ViewSinglePb`（vtable `vu2+0xb115a8`）才显示 → 删除确认框 / 发送到手机框 / **按 fn 放大（ViewZoomPb）** 自动无框，退回全览自动回来 | ✅ 真机验收 |
 | 9 | **层栈全空兜底**：`PB 0→PB 1` 重进回放后 ViewManager 四层 `cur` 全是 `0xffffffff`（照片正常显示但层栈未重建）→ 门控返回 2 放行，绿框直接出现（不必再放大一次校准）；顶层活跃层不是 ViewSinglePb 仍隐藏 | ✅ 真机 RAM 注入验收 |
+| 10 | **缓存命中缺记录自读**（第 51 轮）：重启后 `g_media` 清零，相机对缓存命中的照片只调 `Fsys_Open` 不调 `Fsys_Read` → `fx_tick` 查无记录时按 `fx_open_hit` 保存的 DCIM 路径自调 `Fsys_Open(…,0)`→`Fsys_Read(≤16384)`→`Fsys_Close` 补读一次，数据经本模块 hook0 照常解析入表（同照片只试一次，读不到继续隐藏） | ✅ 真机 RAM 注入验收 |
 
 ---
 
@@ -100,6 +101,15 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
   `refw,refh,cx,cy,ori,fw,fh,ok`。表不随 8 槽环轮转被挤掉（框消失事故的根因，见下）。
 - tick：`g_cur_kind` 为 JPG/RAW 时直接查表（格式+文件名匹配）命中就画、无焦点记录就隐藏、没记录就隐藏等读盘
   （不拿别的格式/别的照片的遗留框顶替）；`g_cur_kind==0`（还没见过 open）回退老的「最新已提交槽」逻辑。
+- **缓存命中补读（第 51 轮）**：`g_media` 在模块 bss，开机清零。冷启后第一次看缓存命中的照片，相机只调
+  `Fsys_Open`（记下 `g_path[kind]` 与 `g_name[kind]`）而不调 `Fsys_Read` → 查表无记录。`fx_tick` 在
+  页面门控全部通过后，若 `g_cur_kind` 为 JPG/RAW、有保存路径且该照片尚未尝试过（`g_rd_try[kind]!=hash`），
+  置标记并调 `fx_self_read()`：照上游 ZVE10-Plugin `zvp_hal_read_sd_head` 的形态
+  `Fsys_Open(path,&fh,0)` → 循环 `Fsys_Read(fh,g_rbuf+total,≤0x4000)` → `Fsys_Close(fh)`，最多读 0x4000
+  （与 probe 解析窗口一致；文件头 16KB 已含 EXIF）；读到的数据照常经过本模块 hook0 的 `probe_after_read`
+  入表，下个 tick 直接出框。同一张照片只试一次；`Fsys_Open` 失败（返回非 0）只写日志 `SRF` 不读不关；
+  `g_media` 命中后清 `g_rd_try`。日志（需 `/setting/zvc/fx_dbg`）：`SRD0 <kind>`、`SRD <total>`、`  sh <hash>`、`SRF <rc>`；
+  `g_dbg2[13]`=补读次数、`g_dbg2[14]`=最近 rc 或读出总字节。
 
 ### 绘制
 
@@ -112,9 +122,9 @@ ZVE10-Plugin（相册对焦点显示思路：MakerNote 0x2027 对焦点 → ux::
 RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址），换次开机必错位。模块版改为：
 
 - **Thumb-2 + `-fPIC`**，编译用 zig cc（`-Xclang -target-feature -Xclang +thumb-mode -Xclang -target-feature -Xclang -neon`）；
-- 所有库地址集中在 `g_tbl[50]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
+- 所有库地址集中在 `g_tbl[53]`（`.data`，`volatile` 防折叠成 `movw/movt` 立即数），
   初值 = 构建会话（`offsets/maps_live35.txt`）运行时地址；
-  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（50 条，4 个库：libObj / viewUnified2 / libInfraFsys / libdig_level）。
+  `mt2mod.py --data` 把这块当 B 类数据指针处理：就地改写 + 登记 **RLC1**（53 条，4 个库：libObj / viewUnified2 / libInfraFsys / libdig_level）。
   core 加载时按本次开机实际基址重算（`bias = 实际基址 − ref_lo`）。
 - 代码侧所有库调用/读数据都经 `g_tbl[i]`（汇编入口 `fx_hook0_entry/fx_hook1_entry` 也是 PC 相对 `adr` + 经 `fx_ptr(i)` 取表项）；
 - 自身状态（`g_scr`、`g_ticker`、`g_vt`、`g_cw`、各种 counter）在模块 **bss**（core 分配并清零）。
@@ -186,6 +196,13 @@ RAM 版 payload 是 ARM 态 `-fno-pic`（内部全是构建会话的绝对地址
   正好弹影子帧进 `fx_post`，再用原厂入口 O 帧恢复调用者返回。注意两处 +8 区间里仍保留原厂 `add r1,pc`
   （`0x19098` / `0x1e58c`），回跳前必须恢复对应字面量（`0x40edc` / `0x3d3c4`）与 `r0`（2 / 1），
   `r6=buf`、`r5=fd`、`sl=len` 也要回填。
+- **冷启后缓存命中照片不出框（第 51 轮）**：`g_media` 记录表在 bss，重启清零；相机对缓存命中的照片只调
+  `Fsys_Open` 不调 `Fsys_Read` → 查表无记录 → `HIDE k`，要按 fn 放大触发读盘才补上。修法照上游
+  `hal_fsys.c` 的 `zvp_hal_read_sd_head`（open→循环 read≤16KB→close）：`fx_self_read()` 用保存的 DCIM 路径
+  自读 0x4000 文件头，数据经本模块 hook0 `probe_after_read` 照常入表；只在页面门控全通过（单张全览、
+  无菜单、无对话框、顶层=ViewSinglePb）时触发，每张照片只试一次，失败只记日志不显示遗留框。
+  实现细节：`g_tbl` 增 `T_FSYS_OPEN/T_FSYS_READ/T_FSYS_CLOSE`（PB_FSYS+0x1e57d/0x19089/0x18fc1，Thumb 位）；
+  `g_path[kind]` 用逐字节拷贝（`ldrb/strb`，防非对齐 word 读）；`g_rbuf` 0x4000 对齐 8。
 
 （RAM 注入阶段的完整台账在会话项目 `A7C_PB_FOCUS_BUGS.md` 第一至十八轮；摘录见 `docs/踩坑摘录.md`。）
 
@@ -235,6 +252,6 @@ zig cc -O1 -w -o build\host_probe_test.exe tools\host_probe_test.c
 
 ## 七、已知限制
 
-- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 50 项 + 三个 hook）。
+- 仅针对 FW 2.03 build `39119_08.2026013101`；其它固件需重新核对 RVA（`g_tbl` 的 53 项 + 三个 hook）。
 - 依赖 mlv2 core 的 SMOD v2 支持（含 `AUTO_ON`、`RLC1`、bss）。
 - 已真机验收（SD 模块形态）；若其它机身异常，回滚方式见 `DELIVERY.md`（删掉 SD 上的 `.mod` 重启即可）。

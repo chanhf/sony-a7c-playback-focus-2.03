@@ -38,6 +38,7 @@ def _load_syms():
     return out
 SYMS = _load_syms()
 S = lambda n: SYMS[n] & ~1
+A = lambda n: CODE + SYMS[n]   # 数据符号用原值（S 会把奇数地址 bit0 清掉）
 SAMPLE = Path(r"D:\chf")
 
 CODE = 0x00100000
@@ -74,7 +75,7 @@ def sym(name: str, addr: int | None = None):
 class Emu:
     def __init__(self, payload: bytes):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-        for a, sz in [(CODE, 0x6000), (0x200000, 0x4000), (DAT, 0x1000), (HEAP, 0x20000),
+        for a, sz in [(CODE, 0xA000), (0x200000, 0x4000), (DAT, 0x1000), (HEAP, 0x20000),
                       (FB, 0x100000), (BUF, 0x10000), (STK, 0x20000)]:
             self.uc.mem_map(a, sz, UC_PROT_ALL)
         self.uc.mem_write(CODE, payload)
@@ -84,6 +85,10 @@ class Emu:
         self.genid = 0x1000
         self.ids = []
         self.stub_map = {}
+        # 第51轮：T_FSYS_OPEN/READ/CLOSE 桩状态（模块自读文件头）
+        self.sr_sample = b""
+        self.sr_calls: list = []
+        self.sr_open_rc = 0
         for i in range(N):
             if i in DATA_IDX:
                 continue
@@ -193,6 +198,22 @@ class Emu:
             n(0x77)  # Fsys_Read 返回值
             uc.reg_write(UC_ARM_REG_PC, regs[8] | 1)
             return
+        elif idx == T["FSYS_OPEN"]:
+            # 第51轮：int Fsys_Open(const char *path, int *out_h, int mode)
+            self.sr_calls.append(("open", r0, r1, r2))
+            if self.sr_open_rc == 0:
+                uc.mem_write(r1, struct.pack("<I", 0x321))
+            n(self.sr_open_rc)
+        elif idx == T["FSYS_READ"]:
+            # 第51轮：int Fsys_Read(int h, void *buf, u32 len)
+            self.sr_calls.append(("read", r0, r1, r2))
+            k = min(r2, len(self.sr_sample))
+            if k:
+                uc.mem_write(r1, self.sr_sample[:k])
+            n(k)
+        elif idx == T["FSYS_CLOSE"]:
+            self.sr_calls.append(("close", r0))
+            n(0)
         else:
             n(0)
         uc.reg_write(UC_ARM_REG_PC, ret | 1)
@@ -337,6 +358,59 @@ def main():
     emu.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=t_sp)
     out = "".join(emu.logs); emu.logs.clear()
     print("LOG5:", repr(out[:600]))
+
+    # ---- 5b) 第51轮：缓存命中无记录 → 模块自读文件头（Fsys_Open/Read/Close）→ 记录写入 → SHOW ----
+    e3 = Emu(payload)
+    e3.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 1, UC_ARM_REG_R1: 2, UC_ARM_REG_R2: 3,
+             UC_ARM_REG_R3: 4, UC_ARM_REG_R4: 5, UC_ARM_REG_R7: 6}, sp=STK + 0x18000)
+    e3.sr_sample = data            # Fsys_Read 返回的文件头字节（与真机 Fsys_Read 钩子看到的同一份）
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)  # 建画布
+    hh = 0x51c0ffee
+    e3.wr(A("g_cur_kind"), 1)                      # 当前屏幕 = JPG
+    e3.wr(A("g_name") + 4, hh)                     # g_name[1] = 该照片 stem 哈希
+    e3.wr(A("g_path_ok") + 4, 1)
+    pth = b"A:\\DCIM\\10030401\\DSC09047.JPG\x00"
+    e3.uc.mem_write(A("g_path") + 104, pth)
+    e3.logs.clear()
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    out = "".join(e3.logs); e3.logs.clear()
+    print("LOG5b-1:", repr(out), "sr_calls:", e3.sr_calls)
+    assert [c[0] for c in e3.sr_calls] == ["open", "read", "close"], "self-read must call Fsys_Open/Read/Close"
+    assert e3.sr_calls[0][1] == A("g_path") + 104, "open path must be saved g_path[1]"
+    assert e3.sr_calls[1][1] == 0x321 and e3.sr_calls[1][3] == 0x4000, "read handle=0x321 len=0x4000"
+    assert bytes(e3.uc.mem_read(A("g_rbuf"), 4)) == data[:4], "g_rbuf filled by Fsys_Read"
+    # 真机上 Fsys_Read 入口会进本模块 hook0 → probe_after_read(g_rbuf, len, fh)；emu 里直接驱动同一段
+    sp_h = STK + 0x8004
+    O3 = [0x4141, 0x5151, 0x6161, 0x7171, 0x8181, 0x9191, 0xa1a1, 0xb1b1, EXIT | 1]
+    e3.uc.mem_write(sp_h, struct.pack("<9I", *O3))
+    e3.call(CODE + S("fx_hook0_entry"), {UC_ARM_REG_R0: 0x321, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(data),
+             UC_ARM_REG_R6: A("g_rbuf"), UC_ARM_REG_R7: 0x7171}, sp=sp_h)
+    e3.logs.clear()
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    out = "".join(e3.logs); e3.logs.clear()
+    print("LOG5b-2:", repr(out[:400]))
+    tok = (hh ^ (1 << 28)) | 1
+    assert "SHOW" in out and e3.rd(A("g_dbg") + 16) == tok, "record hit after self-read should SHOW"
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    assert len(e3.sr_calls) == 3, "no repeated self-read after record hit"
+
+    # ---- 5c) 补读失败（Fsys_Open 报错）：不提交、保持无框、同一张照片不反复重试 ----
+    e4 = Emu(payload)
+    e4.sr_open_rc = -5
+    e4.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 1, UC_ARM_REG_R1: 2, UC_ARM_REG_R2: 3,
+             UC_ARM_REG_R3: 4, UC_ARM_REG_R4: 5, UC_ARM_REG_R7: 6}, sp=STK + 0x18000)
+    e4.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    e4.wr(A("g_cur_kind"), 1); e4.wr(A("g_name") + 4, hh)
+    e4.wr(A("g_path_ok") + 4, 1)
+    e4.uc.mem_write(A("g_path") + 104, pth)
+    e4.logs.clear()
+    e4.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    e4.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    out = "".join(e4.logs)
+    print("LOG5c:", repr(out[:300]), e4.sr_calls)
+    assert [c[0] for c in e4.sr_calls] == ["open"], "failed open: only one attempt, no read/close"
+    assert out.count("SRD0 1") == 1 and e4.rd(A("g_shown")) == 0
+
     # ---- 6) 同其他模块：core 调 on() 即完成挂载（不过触摸/不靠 probe） ----
     e2 = Emu(payload)
     e2.call(CODE + S("fx_mod_on"), {UC_ARM_REG_R0: 1}, sp=sp0)
