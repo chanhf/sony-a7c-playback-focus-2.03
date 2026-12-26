@@ -341,9 +341,19 @@ static volatile u32 g_cur_kind, g_open_gen;
 static volatile u32 g_name[3];
 static volatile u32 g_sig_hash[8];
 /* 第35轮：8 槽环会被后续解析挤掉（切回的旧缓存照片不再重读盘 → 找不到槽 → 框消失）。
-   改成模块自带的照片记录表：32 桶 × 16 word，按「格式 + 文件名 stem 哈希」索引，probe 提交时写入、不随环淘汰。
-   e[0]=tag(hash，最后写) e[1]=kind e[2..8]=refw,refh,cx,cy,ori,fw,fh e[9]=ok(1 有焦点 / 2 无焦点) */
-static volatile u32 g_media[32 * 16];
+   改成模块自带的照片记录表：按「格式 + 文件名 stem 哈希」索引，probe 提交时写入、不随环淘汰。
+   e[0]=tag(hash，最后写) e[1]=kind e[2..8]=refw,refh,cx,cy,ori,fw,fh e[9]=ok(1 有焦点 / 2 无焦点)
+   第53轮：32 桶太小（R+J 双格式把表填满，真机 RAM 实测 bucket15 里 de401e5e k1 与 e03de2ed k2 已经互撞）
+   → 128 桶 × 16 word（+6KB bss）；桶冲突只会让 tick 补读一次（自愈），不会盖掉别的记录。 */
+#define FX_MEDIA_BUCKETS 128u
+static volatile u32 g_media[128 * 16];
+/* 第53轮：probe 不是线程安全的——相机 UI 线程读预览 JPG（131072 缓冲）和 tick 线程自读文件头（g_rbuf）
+   会同时进 Fsys_Read 的 hook0 → 两个线程共用 g_scr 的 S_xx / V_xx / HIST 槽，互相把 V_EXIF/S_N0 清掉
+   → 其中一个线程解析到一半 PFAIL 成 PF 2 → 提交 ok=2「无焦点」记录把正常记录顶掉 → tick 显示 NOF k 隐藏
+   （真机 fx.log dh511 实证：DSC00951/00955/00959 都是 POK(自读 ARW) 与 PF 2(相机预览读) 并发）。
+   修法：probe 入口 try-lock（ldrex/strex），抢不到就整段跳过（不解析不提交，camera 预览读跳过无副作用），
+   tick 自读发现记录没写进去且期间发生过跳过 → 下一 tick 重读重试（最多 3 次/次 tick，连续跳过则保持重试）。 */
+static volatile u32 g_probe_busy, g_probe_skip;
 
 /* 第51轮：重启后相机对「缓存命中」的照片只调 Fsys_Open 不调 Fsys_Read → 模块的 g_media（重启即清）没记录
    → fx_tick 查不到记录只能 HIDE k（旧版一直无框，直到按 fn 放大触发读盘才补上记录）。
@@ -355,7 +365,20 @@ static volatile u32 g_media[32 * 16];
 static char g_path[3][FX_PATH_MAX];
 static volatile u32 g_path_ok[3];
 static volatile u32 g_rd_try[3];       /* 已尝试补读过的照片 hash（命中记录后清 0） */
+static volatile u32 g_rd_try_gen[3];   /* 第52轮：上次补读完成时的 g_open_gen（之后相机再 Fsys_Open 本照片才允许重试一次） */
 static u8 g_rbuf[0x4000] __attribute__((aligned(8)));
+
+/* 第52轮：RAW+JPEG 同录（R+J）丢框。
+   同一条号 DSCxxxxx.JPG / DSCxxxxx.ARW 的 stem 哈希 h 相同，而记录表桶原来只按 h&31 索引、桶里只存一条
+   （me[1]=kind）→ 两种格式的同名照片落在同一桶互相覆盖：相机读了另一格式的 probe（或 POK/PF）
+   就把当前格式的记录顶掉 → tick 查 me[1]!=ck 当「无记录」→ 触发自读；若补读后又被另一格式顶掉，
+   g_rd_try[ck]==h 挡住重试 → 一直 HIDE k；切到别的照片（换 hash）才恢复。
+   修法：桶索引把 kind 混进去，两种格式各占一桶，互不覆盖（记录里仍存 tag=h 与 kind 双校验）。 */
+static volatile u32 *fx_media_rec(u32 h, u32 kind)
+{
+    u32 idx = (h ^ (kind * 0x9e3779b1u)) & (FX_MEDIA_BUCKETS - 1u);
+    return (volatile u32 *)(g_media + (idx << 4));
+}
 
 /* 偏移合法性：off+need 不越界（避开指针加法溢出） */
 static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
@@ -367,10 +390,10 @@ static int off_ok(const u8 *base, const u8 *end, u32 off, u32 need)
 }
 
 /* ---------- C 版 probe（照 probe36 汇编逐条等价：只认小端 II；失败保留 stage） ---------- */
+/* 第53轮：真正的解析体（只在持锁时被调用；内部用 g_scr 的共享暂存 S_xx / V_xx / HIST 槽，必须串行） */
 __attribute__((visibility("hidden"), noinline))
-void probe_after_read(const u8 *buf, u32 len, u32 fd)
+static void probe_parse(const u8 *buf, u32 len, u32 fd)
 {
-    if (!buf) return;
     if (scr_get(S_CNT) == 0u) log_raw("R1\n");   /* 诊断：hook0 第一次进 probe */
     scr_set(S_CNT, scr_get(S_CNT) + 1);
     {
@@ -568,7 +591,7 @@ void probe_after_read(const u8 *buf, u32 len, u32 fd)
         {
             u32 mk = (type == 1u) ? 1u : 2u;
             u32 mh = g_name[mk];
-            volatile u32 *me = (volatile u32 *)(g_media + ((mh & 31u) << 4));
+            volatile u32 *me = fx_media_rec(mh, mk);   /* 第52轮：按 (hash,kind) 分桶，R+J 两种格式互不覆盖 */
             me[2] = rw; me[3] = rh; me[4] = cx; me[5] = cy;
             me[6] = scr_get(S_ORIENT); me[7] = scr_get(S_FW); me[8] = scr_get(S_FH);
             me[1] = mk; me[9] = 1u;
@@ -594,7 +617,7 @@ pfail:
     {
         u32 mk = (type == 1u) ? 1u : 2u;
         u32 mh = g_name[mk];
-        volatile u32 *me = (volatile u32 *)(g_media + ((mh & 31u) << 4));
+        volatile u32 *me = fx_media_rec(mh, mk);   /* 第52轮：按 (hash,kind) 分桶 */
         me[1] = mk; me[9] = 2u; me[0] = mh;
     }
     slot[1] = 2;
@@ -609,9 +632,29 @@ pfail:
 #undef PFAIL
 }
 
+/* 第53轮：串行入口（asm fx_post 调的就是这个名字）。try-lock 用 ldrex/strex 原子交换；
+   抢不到（另一线程正在 probe）→ 整段跳过：只动计数器 + 一行日志（PSK），不碰 g_scr、不写记录。
+   相机预览缓冲的读被跳过无副作用（记录由 tick 自读或下一次读补齐）；
+   tick 自读的 probe 被跳过 → fx_self_read 看 g_probe_skip 有没有涨 → 重读重试。 */
+__attribute__((visibility("hidden"), noinline))
+void probe_after_read(const u8 *buf, u32 len, u32 fd)
+{
+    if (!buf) return;
+    if (__atomic_exchange_n(&g_probe_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        g_probe_skip = g_probe_skip + 1u;
+        if (g_log_on && len >= 8u &&
+            ((buf[0] == 0xffu && buf[1] == 0xd8u) || (buf[0] == 'I' && buf[1] == 'I')))
+            log_tag_n("PSK ", len);   /* 像照片头的读被跳过才记一行，免刷屏 */
+        return;
+    }
+    probe_parse(buf, len, fd);
+    __atomic_store_n(&g_probe_busy, 0u, __ATOMIC_RELEASE);
+}
+
 /* ---------- fx 状态 ---------- */
 static u8  g_ticker[0x200] __attribute__((aligned(8)));
 static u32 g_vt[42] __attribute__((aligned(8)));
+static uptr *g_orig_vt;   /* 第54轮：ctor 后原厂 widget 类表指针（off() 时把 ticker 的 vptr 还原回它） */
 static u8  g_cw[0x400] __attribute__((aligned(8)));
 static volatile u32 g_layer, g_cl_id, g_tl_id;
 static volatile u32 g_shown, g_last_sig, g_pb_state, g_err;
@@ -630,9 +673,25 @@ static u8 *g_bits;
 
 static volatile u32 *scr32(void) { return (volatile u32 *)g_scr; }
 
-/* 层/画布名带一个每次都不一样的后缀（取本 boot 的读计数）：同一进程里热覆写重新 attach 时
-   旧层还活着，同名 createLayer 会直接崩（B21/B26，这次 dh468 热覆写后的 i→无tl 就是它） */
+/* 层/画布名带一个每次都不一样的后缀：同一进程里重新 attach 时旧层还活着，同名 createLayer 会直接崩
+   （B21/B26）。第54轮：原来后缀取 scr_get(S_CNT)+1（bss 里），但 mlv2 core 关→开走的 load_code
+   会把整个 bss 清零 → S_CNT 归 0 → 后缀又变回 1，和本 boot 第一次 attach 建的层重名 → 开关模块必崩
+   （dh511 日志 387012 停在 i 无 tl、整机重启的根因）。改成用 gettimeofday 微秒 + 栈地址 + 序号混出
+   一个不依赖 bss 的值：重新 attach 时时间肯定变了，名字必然不同。 */
 static char g_nm[32];
+static u32 g_name_seq;
+static u32 fx_uniq_id(void)
+{
+    volatile u32 tv[2];
+    tv[0] = 0; tv[1] = 0;
+    sys3(78, (u32)(uptr)tv, 0, 0);   /* gettimeofday(&tv, NULL) */
+    u32 s = tv[1] ^ (tv[0] << 16);
+    s ^= ((u32)(uptr)&tv) << 4;
+    g_name_seq++;
+    s ^= g_name_seq * 0x9e3779b1u;
+    if (!s) s = 1;
+    return s;
+}
 static const char *mk_name(const char *pre, u32 v)
 {
     int i = 0;
@@ -818,7 +877,7 @@ static int canvas_create(void)
     log_raw("cv0\n");
     if (!g_sys) return -1;
     ((fn_bool)(uptr)g_tbl[T_SET_PASSIVE])(g_cw, 1);
-    g_cl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_C15", scr_get(S_CNT) + 1u));
+    g_cl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_C15", fx_uniq_id()));
     void *ly = ((fn_create_layer)(uptr)g_tbl[T_CREATE_LAYER])(g_sys, (const u32 *)&g_cl_id);
     if (!ly) { log_raw("ERR cvlayer\n"); return -2; }
     g_layer = (u32)(uptr)ly;
@@ -1004,31 +1063,49 @@ typedef int (*fn_fsys_open_t)(const char *, int *, int);
 typedef int (*fn_fsys_read_t)(int, void *, u32);
 typedef int (*fn_fsys_close_t)(int);
 
+/* 第53轮返回值：0 = 本次不再重试（记录已写 ok=1/2，或文件读/解析真实失败）；
+   1 = probe 被另一线程占用而整段跳过（记录没写进去）→ 调用方清掉 g_rd_try，下一 tick 自动重试。 */
 __attribute__((visibility("hidden"), noinline))
-static void fx_self_read(u32 ck, u32 h)
+static int fx_self_read(u32 ck, u32 h)
 {
-    int fh = -1;
-    int rc;
-    u32 total = 0;
-    if (ck > 2u || !g_path_ok[ck] || g_path[ck][0] == 0) return;
-    rc = ((fn_fsys_open_t)(uptr)g_tbl[T_FSYS_OPEN])(g_path[ck], &fh, 0);
-    g_dbg2[14] = (u32)rc;
-    if (rc != 0 || fh < 0) {
-        log_tag_n("SRF ", (u32)rc);
-        return;
+    int attempt;
+    if (ck > 2u || !g_path_ok[ck] || g_path[ck][0] == 0) return 0;
+    for (attempt = 0; attempt < 3; attempt++) {
+        int fh = -1;
+        int rc;
+        u32 total = 0;
+        u32 skip0 = g_probe_skip;
+        rc = ((fn_fsys_open_t)(uptr)g_tbl[T_FSYS_OPEN])(g_path[ck], &fh, 0);
+        g_dbg2[14] = (u32)rc;
+        if (rc != 0 || fh < 0) {
+            log_tag_n("SRF ", (u32)rc);
+            return 0;
+        }
+        while (total < 0x4000u) {
+            u32 want = 0x4000u - total;
+            int rd;
+            if (want > 16384u) want = 16384u;
+            rd = ((fn_fsys_read_t)(uptr)g_tbl[T_FSYS_READ])(fh, (void *)(uptr)(g_rbuf + total), want);
+            if (rd <= 0) break;
+            total += (u32)rd;
+        }
+        ((fn_fsys_close_t)(uptr)g_tbl[T_FSYS_CLOSE])(fh);
+        g_dbg2[14] = total;
+        log_num_free("SRD ", total);
+        {
+            volatile u32 *me = fx_media_rec(h, ck);
+            if (me[0] == h && me[1] == ck) {     /* hook0 probe 把记录写进去了（ok=1 或 2） */
+                log_hex_n("  sh ", h);
+                return 0;
+            }
+        }
+        if (g_probe_skip == skip0) {             /* probe 真跑了却没产出记录（解析失败等）→ 不再重试 */
+            log_hex_n("  sh ", h);
+            return 0;
+        }
+        /* 否则：probe 抢锁失败被整段跳过（另一线程正在解析）→ 重读一次 */
     }
-    while (total < 0x4000u) {
-        u32 want = 0x4000u - total;
-        int rd;
-        if (want > 16384u) want = 16384u;
-        rd = ((fn_fsys_read_t)(uptr)g_tbl[T_FSYS_READ])(fh, (void *)(uptr)(g_rbuf + total), want);
-        if (rd <= 0) break;
-        total += (u32)rd;
-    }
-    ((fn_fsys_close_t)(uptr)g_tbl[T_FSYS_CLOSE])(fh);
-    g_dbg2[14] = total;
-    log_num_free("SRD ", total);
-    log_hex_n("  sh ", h);
+    return 1;
 }
 
 /* 第44轮：按上游 ZVE10-Plugin 的思路读 ViewManager 图层栈（zvp_menu_touch_is_single_pb_preview）：
@@ -1290,9 +1367,10 @@ void fx_tick(void *self)
                 return;
             }
             u32 h = g_name[ck];
-            volatile u32 *me = (volatile u32 *)(g_media + ((h & 31u) << 4));
+            volatile u32 *me = fx_media_rec(h, ck);   /* 第52轮：按 (hash,kind) 分桶，R+J 时另一格式的 probe 不再顶掉本格式记录 */
             if (me[0] == h && me[1] == ck) {
                 g_rd_try[ck] = 0;   /* 第51轮：记录命中 → 清掉「已尝试补读」标记（以后若被撞掉可再补读一次） */
+                g_rd_try_gen[ck] = 0;
                 g_dbg2[12] = me[9];
                 if (me[9] != 1u) {
                     if (g_shown) { overlay_hide(); g_shown = 0; log_raw("NOF k\n"); g_dbg[3] = 0; }
@@ -1314,13 +1392,21 @@ void fx_tick(void *self)
             g_dbg2[12] = 0;
             /* 第51轮：查无记录（重启后相机对缓存命中的照片只 Fsys_Open 不 Fsys_Read）→ 模块按保存的路径
                自读文件头一次（fx_self_read → Fsys_Open/Read/Close → hook0 probe 写 g_media）；
-               下一 tick 若记录已在就正常画框，读不到就继续按旧逻辑 HIDE k（不显示遗留框）。 */
-            if ((ck == 1u || ck == 2u) && g_path_ok[ck] && g_rd_try[ck] != h) {
+               下一 tick 若记录已在就正常画框，读不到就继续按旧逻辑 HIDE k（不显示遗留框）。
+               第52轮：同一 hash 的上次补读若已被清掉 g_rd_try，或相机之后又对这张照片发过 Fsys_Open
+               （g_open_gen 变了，例如切走再切回来）→ 允许再试一次；否则同一照片只试一次不空转。 */
+            if ((ck == 1u || ck == 2u) && g_path_ok[ck] &&
+                (g_rd_try[ck] != h || g_rd_try_gen[ck] != g_open_gen)) {
                 g_rd_try[ck] = h;
                 g_dbg2[13] = g_dbg2[13] + 1u;
                 if (g_shown) { overlay_hide(); g_shown = 0; log_raw("HIDE k\n"); }
                 log_tag_n("SRD0 ", ck);
-                fx_self_read(ck, h);
+                if (fx_self_read(ck, h) == 0) {
+                    g_rd_try_gen[ck] = g_open_gen;   /* 含自调 Fsys_Open 引起的那次 gen++ 之后的值 */
+                } else {
+                    g_rd_try[ck] = 0;                /* 第53轮：probe 被占跳过 → 清标记让下一 tick 自动重试 */
+                    g_rd_try_gen[ck] = 0;
+                }
                 g_last_sig = 0; g_dbg[3] = 0;
                 return;
             }
@@ -1365,9 +1451,10 @@ void fx_tick(void *self)
 __attribute__((visibility("hidden")))
 void fx_attach(void)
 {
-    if (g_attached) return;
+    /* 第54轮：改成原子抢占（之前先查后写）——dh511 日志里同一次「关了再开」出现过两条 ATT 交错
+       （sys 0xcfde0 与 0xf6c30），两个线程同时 attach 会在同名层/同一 ticker 上撞崩。 */
+    if (__atomic_exchange_n(&g_attached, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     log_probe_flag();          /* /setting/zvc/fx_dbg 存在才开日志；默认静默（零 fsync 拖累） */
-    g_attached = 1;
     void *sys = ((fn_sysinst)(uptr)g_tbl[T_SYSINST])();
     g_sys = sys;
     log_hex_n("ATT sys ", (u32)(uptr)sys);
@@ -1389,10 +1476,11 @@ void fx_attach(void)
     }
     for (int i = 0; i < 42; i++) g_vt[i] = (u32)orig[i - 2];
     g_vt[34] = (u32)(uptr)&fx_tick;
+    g_orig_vt = orig;
     *(uptr **)g_ticker = &g_vt[2];
     log_raw("v\n");
 
-    g_tl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_T15", scr_get(S_CNT) + 1u));
+    g_tl_id = ((fn_gen_id)(uptr)g_tbl[T_GENID])(mk_name("FX_PB_FOCUS_T15", fx_uniq_id()));
     log_raw("i\n");
     void *tl = ((fn_create_layer)(uptr)g_tbl[T_CREATE_LAYER])(sys, (const u32 *)&g_tl_id);
     log_hex_n("tl ", (u32)(uptr)tl);
@@ -1409,11 +1497,16 @@ void fx_attach(void)
     log_raw("ATTACH ok\n");
 }
 
-/* ---------- 模块生命周期（build 脚本用 --on/--off 指向这两个符号，加 used 防 --gc-sections 删掉） ---------- */
+/* ---------- 模块生命周期（build 脚本用 --on/--off 指向这两个符号，加 used 防 --gc-sections 删掉） ----------
+   第54轮：mlv2 core 的「菜单里关了再开」= toggle off 调 fx_mod_off → hooks_revert；再开 load_code
+   把 bss 全清零（g_attached/g_vt/g_ticker/g_shown… 归 0）后写回 hooks 再调 fx_mod_on。
+   所以 off() 必须先把挂在 wdgsys 上的东西全部摘干净（否则 bss 清零后 animate 还按 vtable 调到清零的
+   g_vt → 空指针跳转整机重启），on()/attach 必须用不依赖 bss 的新层名（见 fx_uniq_id）。 */
 __attribute__((used, visibility("hidden")))
 u32 fx_mod_on(u32 arg)
 {
     (void)arg;
+    log_probe_flag();   /* 先检查日志开关：重载后 g_log_on=0，以前 "MOD ON" 行永远写不出来 */
     log_raw("MOD ON\n");
     /* 照其他模块的触发模式：core 在 UI 线程里调 on()，on 里直接做完挂载（不等触摸、不等 probe） */
     fx_attach();
@@ -1423,7 +1516,18 @@ __attribute__((used, visibility("hidden")))
 u32 fx_mod_off(u32 arg)
 {
     (void)arg;
+    log_probe_flag();
     g_stop = 1;
+    if (g_attached) {
+        if (g_cv_ok && g_shown) { overlay_hide(); g_shown = 0; }
+        if (g_layer)  ((fn_bool)(uptr)g_tbl[T_LAYER_ACTIVE])((void *)(uptr)g_layer, 0);
+        if (g_tlayer) ((fn_bool)(uptr)g_tbl[T_LAYER_ACTIVE])((void *)(uptr)g_tlayer, 0);
+        /* 把 ticker 从 wdgsys 的 animate 列表摘掉（core 重载会把 bss/g_ticker/g_vt 清零），
+           并把 vptr 还原成原厂类表双保险 */
+        ((fn_bool)(uptr)g_tbl[T_SET_ANIMATE])(g_ticker, 0);
+        if (g_orig_vt) *(uptr **)g_ticker = g_orig_vt;
+        g_running = 0;
+    }
     log_raw("MOD OFF\n");
     return 0;
 }

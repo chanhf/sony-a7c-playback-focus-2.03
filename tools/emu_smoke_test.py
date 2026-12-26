@@ -75,7 +75,8 @@ def sym(name: str, addr: int | None = None):
 class Emu:
     def __init__(self, payload: bytes):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-        for a, sz in [(CODE, 0xA000), (0x200000, 0x4000), (DAT, 0x1000), (HEAP, 0x20000),
+        # 第53轮：payload+bss 涨到 ~45KB（g_media 128 桶 +6KB），CODE 映射从 0xA000 放到 0x100000
+        for a, sz in [(CODE, 0x100000), (0x200000, 0x4000), (DAT, 0x1000), (HEAP, 0x20000),
                       (FB, 0x100000), (BUF, 0x10000), (STK, 0x20000)]:
             self.uc.mem_map(a, sz, UC_PROT_ALL)
         self.uc.mem_write(CODE, payload)
@@ -84,11 +85,17 @@ class Emu:
         self.stubcalls: list[int] = []
         self.genid = 0x1000
         self.ids = []
+        self.names: list[str] = []      # 第54轮：GENID 收到的层/画布名
+        self.anim_calls: list = []      # 第54轮：SET_ANIMATE 调用记录（widget, flag）
+        self.tv_us = 997                 # 第54轮：gettimeofday 桩的递增微秒基准
         self.stub_map = {}
         # 第51轮：T_FSYS_OPEN/READ/CLOSE 桩状态（模块自读文件头）
         self.sr_sample = b""
         self.sr_calls: list = []
         self.sr_open_rc = 0
+        # 第53轮：模拟「另一线程正在 probe 里 → 本次 Fsys_Read 的 hook0 probe 抢锁失败被跳过」：
+        #   0=正常；>0=接下来 N 次 read 被跳过；-1=每次 read 都被跳过（只涨 g_probe_skip，不写记录）
+        self.sr_skip_mode = 0
         for i in range(N):
             if i in DATA_IDX:
                 continue
@@ -137,13 +144,21 @@ class Emu:
         if idx == T["WIDGET_CTOR"]:
             onanim = STUB + T["ONANIMATE"] * 8 + 1
             uc.mem_write(r0, struct.pack("<I", onanim - 0x80))
-        elif idx in (T["LAYER_ACTIVE"], T["LAYER_CLEAR"], T["SET_ANIMATE"], T["SET_PASSIVE"],
+        elif idx == T["SET_ANIMATE"]:
+            self.anim_calls.append((r0, r1)); n(1)
+        elif idx in (T["LAYER_ACTIVE"], T["LAYER_CLEAR"], T["SET_PASSIVE"],
                      T["RM_CREATEIMG"], T["SPRITE_INV"], T["MOVE_LAST"], T["WIDGET_MOVE_LAST"],
                      T["SPRITE_SETIMG"], T["SET_LAYER"], T["SET_POS"], T["SET_SIZE"] if False else T["W_SET_SIZE"],
                      T["CI_SET_SIZE"], T["CI_CTOR"], T["CIP_CTOR"], T["CIP_ARENA"],
                      T["GRM_UNLOCK"]):
             n(1)
         elif idx == T["GENID"]:
+            # 第54轮：把 genID 收到的层名记下来（校验关→开重新 attach 后层名不重复，B26）
+            try:
+                nm = bytes(uc.mem_read(r0, 32)).split(b"\0")[0].decode("ascii", "replace")
+            except UcError:
+                nm = "<?>"
+            self.names.append(nm)
             self.genid += 1; n(self.genid)
         elif idx == T["CREATE_LAYER"]:
             n(HEAP + 0x1000)
@@ -210,6 +225,11 @@ class Emu:
             k = min(r2, len(self.sr_sample))
             if k:
                 uc.mem_write(r1, self.sr_sample[:k])
+            if self.sr_skip_mode != 0:
+                if self.sr_skip_mode > 0:
+                    self.sr_skip_mode -= 1
+                bs = self.rd(A("g_probe_skip"))
+                self.wr(A("g_probe_skip"), bs + 1)   # 模拟 hook0 probe 抢锁失败被整段跳过
             n(k)
         elif idx == T["FSYS_CLOSE"]:
             self.sr_calls.append(("close", r0))
@@ -234,6 +254,12 @@ class Emu:
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif r7 == 224:  # gettid
             uc.reg_write(UC_ARM_REG_R0, 4242)
+        elif r7 == 78:  # gettimeofday(tv, NULL)：第54轮层名后缀时钟（fx_sys3 把 a1 放进 r0）
+            self.tv_us += 12345
+            if r0:
+                uc.mem_write(r0, struct.pack("<II", 1766000000 + self.tv_us // 1000000,
+                                             self.tv_us % 1000000))
+            uc.reg_write(UC_ARM_REG_R0, 0)
         else:
             uc.reg_write(UC_ARM_REG_R0, 0)
 
@@ -260,6 +286,11 @@ class Emu:
 
     def wr(self, addr, v):
         self.uc.mem_write(addr, struct.pack("<I", v & 0xffffffff))
+
+
+def rec_rd(e, h, k):
+    """第53轮：g_media 128 桶时的 (hash,kind) 记录 tag 读取"""
+    return e.rd(A("g_media") + (((h ^ (k * 0x9e3779b1)) & 127) << 6))
 
 
 def main():
@@ -411,6 +442,99 @@ def main():
     assert [c[0] for c in e4.sr_calls] == ["open"], "failed open: only one attempt, no read/close"
     assert out.count("SRD0 1") == 1 and e4.rd(A("g_shown")) == 0
 
+    # ---- 5d) 第52轮：RAW+JPG 同录（同 stem 哈希 h）两种格式记录互不覆盖 ----
+    arw_sample = None
+    if SAMPLE.is_dir():
+        for p in sorted(SAMPLE.rglob("*")):
+            if p.is_file() and p.suffix.lower() == ".arw":
+                arw_sample = p; break
+    if arw_sample is not None:
+        arw = arw_sample.read_bytes()[:0x4000]
+        e5 = Emu(payload)
+        e5.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 1, UC_ARM_REG_R1: 2, UC_ARM_REG_R2: 3,
+                 UC_ARM_REG_R3: 4, UC_ARM_REG_R4: 5, UC_ARM_REG_R7: 6}, sp=STK + 0x18000)
+        e5.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        sp_h5 = STK + 0x8004
+        O5 = [0x4141, 0x5151, 0x6161, 0x7171, 0x8181, 0x9191, 0xa1a1, 0xb1b1, EXIT | 1]
+        e5.wr(A("g_name") + 4, hh)   # g_name[1] = JPG stem hash
+        e5.wr(A("g_name") + 8, hh)   # g_name[2] = ARW 同 stem → 同 hash
+        e5.uc.mem_write(BUF, data)
+        e5.uc.mem_write(sp_h5, struct.pack("<9I", *O5))
+        e5.call(CODE + S("fx_hook0_entry"), {UC_ARM_REG_R0: 0x11, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(data),
+                 UC_ARM_REG_R6: BUF, UC_ARM_REG_R7: 0x7171}, sp=sp_h5)
+        e5.uc.mem_write(BUF, arw)
+        e5.uc.mem_write(sp_h5, struct.pack("<9I", *O5))
+        e5.call(CODE + S("fx_hook0_entry"), {UC_ARM_REG_R0: 0x12, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(arw),
+                 UC_ARM_REG_R6: BUF, UC_ARM_REG_R7: 0x7171}, sp=sp_h5)
+        rec = lambda k: e5.rd(A("g_media") + (((hh ^ (k * 0x9e3779b1)) & 127) << 6))
+        assert rec(1) == hh and rec(2) == hh, "R+J records must coexist in separate buckets"
+        e5.wr(A("g_cur_kind"), 1)
+        e5.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        assert e5.rd(A("g_dbg") + 16) == ((hh ^ (1 << 28)) | 1), "JPG record must survive ARW probe"
+        e5.wr(A("g_cur_kind"), 2)
+        e5.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        assert e5.rd(A("g_dbg") + 16) == ((hh ^ (2 << 28)) | 1), "ARW record must be found"
+        print("LOG5d: R+J same-stem both kinds coexist OK (arw sample:", arw_sample.name, ")")
+
+        # ---- 5e) 第53轮：probe try-lock —— 另一线程占用时整段跳过（不写记录/不碰槽），释放后再来正常 POK ----
+        e6 = Emu(payload)
+        e6.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 1, UC_ARM_REG_R1: 2, UC_ARM_REG_R2: 3,
+                 UC_ARM_REG_R3: 4, UC_ARM_REG_R4: 5, UC_ARM_REG_R7: 6}, sp=STK + 0x18000)
+        e6.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        e6.wr(A("g_name") + 4, hh)
+        e6.wr(A("g_probe_busy"), 1)          # 模拟另一线程正在 probe_parse 里
+        e6.uc.mem_write(BUF, data)
+        e6.uc.mem_write(sp_h5, struct.pack("<9I", *O5))
+        e6.logs.clear()
+        e6.call(CODE + S("fx_hook0_entry"), {UC_ARM_REG_R0: 0x21, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(data),
+                 UC_ARM_REG_R6: BUF, UC_ARM_REG_R7: 0x7171}, sp=sp_h5)
+        out = "".join(e6.logs); e6.logs.clear()
+        print("LOG5e-1:", repr(out))
+        assert "POK" not in out and "PR " not in out, "contended probe must skip whole parse"
+        assert e6.rd(A("g_probe_skip")) == 1, "skip counter"
+        assert rec_rd(e6, hh, 1) != hh, "contended probe must not write media record"
+        assert e6.rd(A("g_scr") + 0x18) == 0, "contended probe must not touch sigcnt"
+        e6.wr(A("g_probe_busy"), 0)
+        e6.call(CODE + S("fx_hook0_entry"), {UC_ARM_REG_R0: 0x22, UC_ARM_REG_R1: 0x40edc, UC_ARM_REG_R2: len(data),
+                 UC_ARM_REG_R6: BUF, UC_ARM_REG_R7: 0x7171}, sp=sp_h5)
+        out = "".join(e6.logs); e6.logs.clear()
+        print("LOG5e-2:", repr(out))
+        assert "POK" in out and rec_rd(e6, hh, 1) == hh, "after release probe works & writes record"
+        assert e6.rd(A("g_probe_busy")) == 0, "lock must be released"
+        print("LOG5e: probe try-lock skip/after-release OK")
+
+        # ---- 5f) 第53轮：自读时 probe 被占跳过 → 当次重读重试；连续被占 → 返回 1 清 g_rd_try 让下一 tick 再试 ----
+        e7 = Emu(payload)
+        e7.call(CODE + S("fx_hook1_entry"), {UC_ARM_REG_R0: 1, UC_ARM_REG_R1: 2, UC_ARM_REG_R2: 3,
+                 UC_ARM_REG_R3: 4, UC_ARM_REG_R4: 5, UC_ARM_REG_R7: 6}, sp=STK + 0x18000)
+        e7.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        e7.sr_sample = data
+        e7.wr(A("g_cur_kind"), 1); e7.wr(A("g_name") + 4, hh)
+        e7.wr(A("g_path_ok") + 4, 1)
+        e7.uc.mem_write(A("g_path") + 104, pth)
+        e7.sr_skip_mode = 1        # 第 1 次 read 的 probe 被跳过 → 应重读第 2 次
+        e7.logs.clear()
+        e7.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        reads1 = [c for c in e7.sr_calls if c[0] == "read"]
+        print("LOG5f-1:", repr("".join(e7.logs)[:200]), "reads:", len(reads1))
+        assert len(reads1) == 2, "skipped probe should trigger one more read attempt in same self-read"
+        assert e7.rd(A("g_rd_try") + 4) == hh, "2nd attempt was not skipped -> genuine fail, keep try-hash"
+        e7.sr_calls.clear(); e7.sr_skip_mode = -1   # 每次都跳过：3 次尝试后放弃并返回 1 → 清 g_rd_try
+        e7.wr(A("g_open_gen"), e7.rd(A("g_open_gen")) + 1)   # 模拟真机里自读的 Fsys_Open 让 gen++（允许再试）
+        e7.logs.clear()
+        e7.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        reads2 = [c for c in e7.sr_calls if c[0] == "read"]
+        print("LOG5f-2 reads:", len(reads2), "g_rd_try:", hex(e7.rd(A("g_rd_try") + 4)))
+        assert len(reads2) == 3, "bounded 3 attempts"
+        assert e7.rd(A("g_rd_try") + 4) == 0 and e7.rd(A("g_rd_try_gen") + 4) == 0, \
+            "all-contended self-read must clear try markers for next-tick retry"
+        e7.sr_calls.clear(); e7.sr_skip_mode = 0
+        e7.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+        assert len([c for c in e7.sr_calls if c[0] == "read"]) >= 1, "next tick retries self-read"
+        print("LOG5f: self-read contended retry contract OK")
+    else:
+        print("WARN: no sample arw; skip 5d")
+
     # ---- 6) 同其他模块：core 调 on() 即完成挂载（不过触摸/不靠 probe） ----
     e2 = Emu(payload)
     e2.call(CODE + S("fx_mod_on"), {UC_ARM_REG_R0: 1}, sp=sp0)
@@ -418,6 +542,40 @@ def main():
     print("LOG6:", repr(l6[:400]))
     assert e2.rd(CODE + S("g_attached")) == 1 and e2.rd(CODE + S("g_running")) == 1, "mod_on attach"
     assert "ATTACH ok" in l6, "mod_on should attach"
+
+    # ---- 7) 第54轮：菜单里关了再开（core: off() → hooks_revert → load_code 清零 bss → on()）不崩、不重名 ----
+    from elftools.elf.elffile import ELFFile
+    bss = None
+    with open(ELF, "rb") as _f:
+        _e = ELFFile(_f)
+        for _s in _e.iter_sections():
+            if _s.name == ".bss":
+                bss = (_s["sh_addr"], _s["sh_size"]); break
+    assert bss, "no .bss"
+    e3 = Emu(payload)
+    e3.call(CODE + S("fx_mod_on"), {UC_ARM_REG_R0: 1}, sp=sp0)
+    assert "ATTACH ok" in "".join(e3.logs) and "MOD ON" in "".join(e3.logs), "mod_on logs MOD ON + attaches"
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)   # canvas_create → C 层名
+    names1 = list(e3.names)
+    e3.anim_calls.clear(); e3.logs.clear()
+    e3.call(CODE + S("fx_mod_off"), {UC_ARM_REG_R0: 0}, sp=sp0)
+    l7 = "".join(e3.logs); print("LOG7 off:", repr(l7[:160]), "anim:", e3.anim_calls, "names:", names1)
+    assert "MOD OFF" in l7, "mod_off log (log_probe_flag first)"
+    assert e3.rd(A("g_running")) == 0 and e3.rd(A("g_stop")) == 1
+    # off 必须把 ticker 从 wdgsys animate 摘掉，并把 vptr 还原回原厂类表
+    assert any(a == CODE + S("g_ticker") and f == 0 for a, f in e3.anim_calls), "ticker removed from animate"
+    assert e3.rd(A("g_ticker")) == e3.rd(A("g_orig_vt")), "ticker vptr restored"
+    # 模拟 core.load_code：清零整个 bss（g_attached/g_vt/g_ticker/g_scr… 全归 0）
+    e3.uc.mem_write(CODE + bss[0], b"\0" * bss[1])
+    assert e3.rd(A("g_attached")) == 0 and e3.rd(A("g_running")) == 0
+    e3.logs.clear()
+    e3.call(CODE + S("fx_mod_on"), {UC_ARM_REG_R0: 1}, sp=sp0)      # 再开
+    l7b = "".join(e3.logs); print("LOG7 on2:", repr(l7b[:240]))
+    assert "MOD ON" in l7b and "ATTACH ok" in l7b, "re-enable after bss zero attaches"
+    e3.call(CODE + S("fx_tick"), {UC_ARM_REG_R0: CODE + S("g_ticker")}, sp=STK + 0x10000)
+    names2 = e3.names[len(names1):]
+    print("names2:", names2)
+    assert len(names2) >= 2 and not (set(names1) & set(names2)), "re-attach layer names must not collide (B26)"
     print("ALL OK")
 
 

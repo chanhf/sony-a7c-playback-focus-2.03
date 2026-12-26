@@ -2,7 +2,7 @@
 
 > 项目：ILCE-7C（A7C，FW 2.03）相册回放单张全览显示对焦框（绿色 18×12，竖持自动旋转 12×18）
 > 形态：**SMOD v2 模块** `回放焦点显示.mod`（SD 卡 `mods/` 加载，AUTO_ON 默认开启，不靠触摸触发）
-> 状态：**已真机验收**（2026-12-20 首版：JPG/ARW、切格式/翻旧照片、横竖持、菜单/索引页隐藏；2026-12-21 修订版：ViewManager 层栈门控——删除确认/发送到手机/按 fn 放大自动隐藏，摘除三只诊断钩子后放大进出与回取景对焦不崩；同日第 48 轮清理死表项去 viewUnified6；第 49 轮加层栈全空兜底 VMG 2；**第 50 轮把 hook0/hook2 挪到入口 +8 保留原厂入口前 8 字节，与 LookPicker v2.3.1 共存（修 D0000004）**；**第 51 轮加「缓存命中缺记录自读」：g_media 重启清空且缓存命中只 Open 不 Read → tick 查无记录时用保存的 DCIM 路径自调 Fsys_Open→Fsys_Read≤16KB→Fsys_Close 补读一次并入表**，RAM 注入真机验收「可以了」）
+> 状态：**已真机验收**（2026-12-20 首版：JPG/ARW、切格式/翻旧照片、横竖持、菜单/索引页隐藏；2026-12-21 修订版：ViewManager 层栈门控——删除确认/发送到手机/按 fn 放大自动隐藏，摘除三只诊断钩子后放大进出与回取景对焦不崩；同日第 48 轮清理死表项去 viewUnified6；第 49 轮加层栈全空兜底 VMG 2；**第 50 轮把 hook0/hook2 挪到入口 +8 保留原厂入口前 8 字节，与 LookPicker v2.3.1 共存（修 D0000004）**；**第 51 轮加「缓存命中缺记录自读」：g_media 重启清空且缓存命中只 Open 不 Read → tick 查无记录时用保存的 DCIM 路径自调 Fsys_Open→Fsys_Read≤16KB→Fsys_Close 补读一次并入表**，RAM 注入真机验收「可以了」；第 52/53 轮修 R+J 同录丢框：g_media 128 桶按 (hash,kind) 分桶 + probe 入口 ldrex/strex try-lock 串行化 + 自读被占重试，dh512 RAM 注入验收「可以了」；**第 54 轮修「菜单里关了再开模块 → 崩溃重启」**：off() 隐藏叠层/停两层层/把 ticker 从 wdgsys animate 摘掉并还原 vptr 原厂、fx_attach 改原子抢占、层名后缀改 gettimeofday 微秒不依赖会被 core.load_code 清零的 bss 计数（修 B26 同名 createLayer 崩）；离线 verify+emu 通过，待 SD 开关复验）
 > 归档日期：2026-12-23
 
 ---
@@ -12,8 +12,8 @@
 | 项 | 结论 |
 |---|---|
 | 目标机身 | ILCE-7C（A7C），FW 2.03 / `39119_08.2026013101`（Cortex-A5，无 NEON） |
-| 交付件 | `build/回放焦点显示.mod` — 14732 B，sha256 `cc8127dffb6385ae2f7c9b3e4512ab9d24158cd8ca3698119bb492885e486fb9` |
-| 容器 | SMOD v2，name=`回放焦点显示`，flags=`0xC`(RELOC\|AUTO_ON)，code 14192 B，bss 25112 B |
+| 交付件 | `build/回放焦点显示.mod` — 15588 B，sha256 `d377f31f6835be4865fc713fe13c7bce09f02b5f1c5c71b3c2ff87c6c7d0c751` |
+| 容器 | SMOD v2，name=`回放焦点显示`，flags=`0xC`(RELOC\|AUTO_ON)，code 15048 B，bss 31296 B |
 | 钩子 | 3 个：`libInfraFsys.so+0x19090`（Fsys_Read 入口 +8，8 B）、`libObj.so+0x6184B4`（postMousePress 尾 bl，8 B）、`libInfraFsys.so+0x1E584`（Fsys_Open 入口 +8，8 B）——三处均 8 B 跳板；Fsys_Read/Fsys_Open 入口前 8 字节保持原厂（与 LookPicker v2.3.1 共存） |
 | 重定位 | RLC1：4 库 / 53 条（= `g_tbl[53]` 全部表项；第 48 轮起去掉 viewUnified6 依赖） |
 | 数据来源 | EXIF MakerNote `0x2027`(refW,refH,cx,cy) + `0x2037`(fw,fh)；JPG / ARW 通吃 |
@@ -49,7 +49,7 @@ a7c-playback-focus/
 |---|---|
 | zig 构建 | `zig cc`（arm-linux-gnueabihf / cortex_a5 / `-mfpu=vfpv3-d16` / **`-Xclang -target-feature -Xclang -neon`** / Thumb-2 / `-fPIC` / `-fvisibility=hidden`）通过，无 `.got/.plt` |
 | ISA 审计 | `neon_audit` 通过：`.ARM.attributes` 无 `0c 02`(Advanced_SIMD_arch)；沿控制流可达指令无 NEON / q 寄存器 / d16–d31（真机 Cortex-A5 无 NEON，见 §7） |
-| ELF 形状 | `.text` + `.rodata` + `.data`(g_tbl 212 B) + `.bss` 25112 B；payload 14192 B = `__bss_start`（精确分段见 `build/pb_focus_mod.report.md`） |
+| ELF 形状 | `.text` + `.rodata` + `.data`(g_tbl 212 B) + `.bss` 31296 B；payload 15048 B = `__bss_start`（精确分段见 `build/pb_focus_mod.report.md`） |
 | g_tbl 校验 | 53 项初值与源码逐一相等（build 脚本断言） |
 | mt2mod 严格模式 | 全部 `[OK]`：地址台账无冲突、FNV 一致、on 入口非裸 `bx lr`、hook 落声明区间、替换块外指令原样、ldr.w 全命中池槽、数据区 53/53 登记、整段可干净反汇编、重定位仿真 53/53 ✓ |
 | 重定位仿真 | 53 条逐条回算 == 原运行时地址（恒等改写）；hook0/hook1/hook2 回算 == 0x4B10090 / 0x6A4A4B4 / 0x4B15584 ✓ |
@@ -131,18 +131,18 @@ $env:LIB_ROOT = "D:\fw203\playback_focus\a7c-playback-focus\fw"
 
 ---
 
-## 6. 关键数字（14732 B 版）
+## 6. 关键数字（15588 B 版）
 
 | 项 | 值 |
 |---|---|
 | 构建会话基址（maps_live35） | libObj 0x06432000 / viewUnified2 0x16C54000 / libInfraFsys 0x04AF7000 / libdig_level text 0x0E434000（roll 0x0E4423C8） |
-| hook0 | rt 0x04B10090 = libInfraFsys+0x19090（Fsys_Read 入口 +8），8 B，入口 code+0x334C（`fx_hook0_entry` 0x334C） |
-| hook1 | rt 0x06A4A4B4 = libObj+0x6184B4（postMousePress 尾 bl），8 B，入口 code+0x3396（`fx_hook1_entry` 0x3396） |
-| hook2 | rt 0x04B15584 = libInfraFsys+0x1E584（Fsys_Open 入口 +8），8 B，入口 code+0x33BE（`fx_hook2_entry` 0x33BE） |
-| on / off | fx_mod_on code+0x0 / fx_mod_off code+0x60（头里存 \|1：0x1 / 0x61） |
-| 关键符号 | fx_tick 0x12C0、fx_self_read 0x2CD0、g_tbl 0x3698（53 项，`.data`）、g_path 0x5025、g_rbuf 0x5968、__bss_start 0x3770、__bss_end 0x9988（详见 `build/pb_focus_mod.report.md` / 第 51 轮台账） |
+| hook0 | rt 0x04B10090 = libInfraFsys+0x19090（Fsys_Read 入口 +8），8 B，入口 code+0x36A4（`fx_hook0_entry` 0x36A4） |
+| hook1 | rt 0x06A4A4B4 = libObj+0x6184B4（postMousePress 尾 bl），8 B，入口 code+0x36EE（`fx_hook1_entry` 0x36EE） |
+| hook2 | rt 0x04B15584 = libInfraFsys+0x1E584（Fsys_Open 入口 +8），8 B，入口 code+0x3716（`fx_hook2_entry` 0x3716） |
+| on / off | fx_mod_on code+0x0 / fx_mod_off code+0x88（头里存 \|1：0x1 / 0x89） |
+| 关键符号 | fx_tick 0x12E4、fx_self_read 0x2E8C、fx_attach 0x30B4、g_tbl 0x39F4（53 项，`.data`）、g_path 0x3B64、g_media 0x54DC（128 桶）、g_rbuf 0x74E0、g_ticker 0x3CB8、g_vt 0x4FE0、g_orig_vt 0x5088、__bss_start 0x3AC8、__bss_end 0xB508（详见 `build/pb_focus_mod.report.md` / 第 52–54 轮台账） |
 | 常量池槽 | 见 `build/pb_focus_mod.report.md`（控制流遍历求得，已作为 `--data` 不透明区喂 mt2mod） |
-| 产物 | 14732 B = 68 头 + 3×40 hook + 14192 code + RLC1(8+4×32+53×4+4) |
+| 产物 | 15588 B = 68 头 + 3×40 hook + 15048 code + RLC1(8+4×32+53×4+4) |
 
 ---
 

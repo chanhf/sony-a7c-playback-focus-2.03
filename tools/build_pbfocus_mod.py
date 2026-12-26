@@ -147,7 +147,11 @@ def const_pool_slots(payload: bytes, funcs):
                             slots.add(t)
                 mn, op, sz = ins.mnemonic, ins.op_str, ins.size
                 regs = [x.strip() for x in op.replace("{", "").replace("}", "").split(",")]
-                if mn.startswith(("bx", "tb")) or "pc" in regs:
+                if mn.startswith(("bx", "tb")):
+                    break
+                # 第52轮：-fPIC 的 `ldr rX,[pc,#imm]; add rX,pc` 不是控制流转移，别在这里停
+                # （停了后面整段函数的字面量池都扫不到 → 池字节被当代码喂 mt2mod → 「整段 code 可干净反汇编」失败）
+                if "pc" in regs and not (mn.startswith("add") or mn.startswith("adr")):
                     break
                 if mn.startswith("bl") and not mn.startswith("blx") and "#" in op:
                     t = tgt_of(op)
@@ -231,7 +235,10 @@ def neon_audit(elf_path: Path, payload: bytes, funcs):
                     bad.append(f"{ins.address:04x} {ins.mnemonic} {ins.op_str}")
                 mn, op, sz = ins.mnemonic, ins.op_str, ins.size
                 regs = [x.strip() for x in op.replace("{", "").replace("}", "").split(",")]
-                if mn.startswith(("bx", "tbb", "tbh")) or "pc" in regs:
+                if mn.startswith(("bx", "tbb", "tbh")):
+                    break
+                # 第52轮：同上，`add rX,pc` 是 -fPIC 取地址（数据操作），不是控制流终止；只有写 pc 才算（ldr pc/mov pc/pop pc）
+                if "pc" in regs and not (mn.startswith("add") or mn.startswith("adr")):
                     break
                 if mn.startswith("bx") or mn.startswith("tb"):
                     break
